@@ -481,12 +481,18 @@ labelled as judgments the model may cite but not treat as the statute text itsel
 
 The **Agentic RAG** tab answers questions about the Latin Patriarchate's project archive (ACN
 applications, approvals, budgets, invoices, reports), citing file and page. The archive, its index
-and the retrieval code live outside this repo, in `C:\Users\iB\Projects\RAG_LPJ` (`pipeline/`,
-package `lpj_rag`, its own `.venv`; see `pipeline/README.md` there). The tab talks to it through a
+and the retrieval code live in `RAG_LPJ\` inside this repo: `14. ACN pastoral projects\` (the
+archive, read-only), `pipeline\` (package `lpj_rag`, its own `.venv`; see `pipeline\README.md`) and
+`work\` (extraction cache, SQLite, LanceDB, reports). Only the pipeline code is tracked in git; the
+archive, `work\`, `tessdata\` and the venv are git-ignored, so copy them by hand to a new PC. Some
+archive paths are longer than 260 characters, so turn on Windows long paths once (Administrator
+PowerShell, then sign out and in) or those files can't be read:
+`New-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force`.
+The tab talks to it through a
 small local service; everything -- OCR, embeddings (bge-m3), reranking, and the answer (the model
 picked in the size selector, via Ollama) -- runs on this machine.
 
-0. **Setup**: `scripts/setup.ps1` (or `setup.sh`) finds the pipeline at `..\RAG_LPJ\pipeline`
+0. **Setup**: `scripts/setup.ps1` (or `setup.sh`) finds the pipeline at `RAG_LPJ\pipeline`
    (override with `-LpjPipelineDir` / `LPJ_RAG_DIR`, skip with `-SkipAgenticRag` /
    `SKIP_AGENTIC_RAG=1`), creates its `.venv`, installs `requirements-agentic-rag.txt` into it
    (LanceDB, sentence-transformers, torch -- CPU wheel without an NVIDIA GPU -- PyMuPDF,
@@ -496,7 +502,7 @@ picked in the size selector, via Ollama) -- runs on this machine.
 1. **Build the index** (once, and again after adding files; only new files are processed):
 
    ```bash
-   cd C:\Users\iB\Projects\RAG_LPJ\pipeline
+   cd RAG_LPJ\pipeline
    .venv\Scripts\python -m lpj_rag all
    ```
 
@@ -509,7 +515,7 @@ picked in the size selector, via Ollama) -- runs on this machine.
    Start/Stop Agentic RAG buttons. By hand, leave this window open:
 
    ```bash
-   cd C:\Users\iB\Projects\RAG_LPJ\pipeline
+   cd RAG_LPJ\pipeline
    .venv\Scripts\python -m lpj_rag serve
    ```
 

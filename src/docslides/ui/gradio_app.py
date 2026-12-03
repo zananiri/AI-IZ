@@ -1065,7 +1065,7 @@ def build_legal_tab(model_size_selector: gr.Radio) -> None:
 
 # ---------------------------------------------------------------------------
 # Agentic RAG tab -- chat with the LPJ projects archive (ACN pastoral projects).
-# The index and its retrieval live in a separate project (RAG_LPJ/pipeline,
+# The index and its retrieval live in a separate project (RAG_LPJ/pipeline in this repo,
 # package lpj_rag, its own venv) served on this machine by
 # `python -m lpj_rag serve`; this tab only talks to that service over
 # loopback. Answers come from the local Ollama model picked in the size selector.
@@ -1073,7 +1073,7 @@ def build_legal_tab(model_size_selector: gr.Radio) -> None:
 
 LPJ_RAG_URL = os.environ.get("LPJ_RAG_URL", "http://127.0.0.1:8765")
 _LPJ_START_HINT = (
-    "Start it in a terminal: `cd C:\\Users\\iB\\Projects\\RAG_LPJ\\pipeline` then "
+    "Start it in a terminal: `cd RAG_LPJ\\pipeline` (in the app's folder) then "
     "`.venv\\Scripts\\python -m lpj_rag serve`"
 )
 

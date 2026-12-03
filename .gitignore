@@ -35,3 +35,9 @@ legal_txt/Legal_Corpus/
 # committed. Only the folder's README is tracked. Their index lives under data/ (ignored above).
 legal_data/*
 !legal_data/README.md
+
+# Agentic RAG (RAG_LPJ/): the LPJ project archive, its index/outputs and the pipeline's venv stay
+# local -- copy them by hand. Only the pipeline code (lpj_rag, config.yaml, README.md) is tracked.
+RAG_LPJ/*
+!RAG_LPJ/pipeline/
+RAG_LPJ/pipeline/tessdata/

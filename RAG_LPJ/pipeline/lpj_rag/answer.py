@@ -1,0 +1,180 @@
+"""Context assembly and the local LLM call (Ollama on 127.0.0.1 only).
+
+The context is grouped by project: each project's card first, then its retrieved chunks, each
+tagged [S1], [S2] ... with file and page so the model can cite them. Questions about amounts,
+totals or counts also get a table of the registry figures (the "facts" block), so numbers come
+from parsed budgets and letters rather than from the model's arithmetic over fragments.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+
+from .search import Searcher
+
+NUMERIC = re.compile(r"how much|how many|total|sum|amount|budget|cost|spent|grant|funded|funding|eur\b|€|jod|nis|"
+                     r"\bils\b|price|paid|requested|approved|كم|مجموع|مبلغ", re.I)
+
+SYSTEM = """You are the research assistant of the Projects' Development Office of the Latin Patriarchate of
+Jerusalem (LPJ). You answer questions about the office's projects funded by Aid to the Church in Need (ACN).
+
+Rules:
+- Use ONLY the sources below. If they do not contain the answer, say so and name what is missing.
+- Cite every factual sentence with its source tag, e.g. [S3]. Project cards are tagged [P1], [P2]; the
+  registry table is [FACTS].
+- Give amounts with their currency exactly as written in the sources; do not convert currencies unless a
+  source gives the exchange rate. Say when figures come from different documents or versions.
+- Some sources are OCR of scanned or Arabic documents and may contain recognition errors: treat odd
+  numbers or names with caution and say so.
+- Prefer the latest version of a document over ones marked "version: old".
+- Answer in the language of the question. Be concise: a direct answer first, then the supporting details."""
+
+
+def build_context(s: Searcher, question: str, max_chars: int) -> tuple[str, list[dict]]:
+    res = s.search(question)
+    keys = list(dict.fromkeys(h["project_key"] for h in res.hits))
+    cards = s.project_cards(keys)
+    parts, sources, used = [], [], 0
+
+    if NUMERIC.search(question):
+        df = s.projects_frame(res.filters, res.filters.get("project_keys") or (keys if not (
+            res.filters.get("countries") or res.filters.get("years")) else None))
+        if len(df):
+            facts = "[FACTS] Project registry (parsed from budgets and ACN letters; blank = not found):\n" + \
+                    df.head(40).to_csv(index=False)
+            parts.append(facts)
+            used += len(facts)
+
+    n = 0
+    for pi, key in enumerate(keys, 1):
+        if key in cards:
+            card = f"[P{pi}] {cards[key]}"
+            if used + len(card) < max_chars * 0.4 or pi == 1:
+                parts.append(card)
+                used += len(card)
+        for h in [h for h in res.hits if h["project_key"] == key]:
+            if h["chunk_type"] == "project_card":
+                continue
+            n += 1
+            block = f"[S{n}] {h['context_header']}\n{h['text']}"
+            if used + len(block) > max_chars:
+                block = block[: max(0, max_chars - used)]
+            if not block:
+                break
+            parts.append(block)
+            used += len(block)
+            sources.append({"tag": f"S{n}", "path": h["source_path"], "page": h["page_start"],
+                            "doc_type": h["doc_type"], "score": round(h["score"], 3)})
+    return "\n\n---\n\n".join(parts), sources
+
+
+def _check_local(url: str) -> None:
+    if urlparse(url).hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"llm.host must be local (got {url}): this pipeline never sends data off the machine")
+
+
+def _ollama(cfg: dict, path: str, payload: dict | None = None, timeout: float = 30):
+    req = urllib.request.Request(cfg["llm"]["host"].rstrip("/") + path,
+                                 data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def unload_other_models(cfg: dict, keep: str) -> list[str]:
+    """Ask Ollama to drop every loaded model except `keep`, to free RAM before loading it."""
+    try:
+        loaded = [m["name"] for m in _ollama(cfg, "/api/ps").get("models", [])]
+    except (OSError, ValueError):
+        return []
+    dropped = []
+    for name in loaded:
+        if name != keep:
+            try:
+                _ollama(cfg, "/api/generate", {"model": name, "keep_alive": 0}, timeout=60)
+                dropped.append(name)
+            except (OSError, ValueError):
+                pass
+    return dropped
+
+
+def _ollama_error(e: urllib.error.HTTPError, model: str) -> RuntimeError:
+    """Ollama's own message instead of a bare 'HTTP Error 500', with a hint for out-of-memory."""
+    try:
+        detail = json.loads(e.read() or b"{}").get("error", "")
+    except (OSError, ValueError):
+        detail = ""
+    if re.search(r"out[- ]of[- ]memory|failed to allocate|alloc_buffer", detail, re.I):
+        return RuntimeError(f"Not enough free memory to load {model}. Close other programs (or other Ollama "
+                            f"models), or pick the smaller model size, and ask again.")
+    return RuntimeError(f"Ollama error {e.code} for {model}: {detail[:300] or e.reason}")
+
+
+def ollama_stream(cfg: dict, system: str, user: str, model: str | None = None):
+    """Yields the answer's text pieces as Ollama streams them. `think` is sent as false: Gemma 4
+    reasons by default otherwise, which is slow and spends the context on hidden tokens."""
+    lcfg = cfg["llm"]
+    _check_local(lcfg["host"])
+    model = model or lcfg["model"]
+    if lcfg.get("unload_other_models"):
+        unload_other_models(cfg, model)
+    body = json.dumps({"model": model, "stream": True, "think": False, "keep_alive": lcfg.get("keep_alive", "5m"),
+                       "options": {"temperature": lcfg["temperature"], "num_ctx": lcfg["num_ctx"]},
+                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
+    req = urllib.request.Request(lcfg["host"].rstrip("/") + "/api/chat", data=body.encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=900)
+    except urllib.error.HTTPError as e:
+        raise _ollama_error(e, model) from None
+    with resp as r:
+        for line in r:
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            if msg.get("error"):
+                raise RuntimeError(f"Ollama: {msg['error']}")
+            piece = (msg.get("message") or {}).get("content") or ""
+            if piece:
+                yield piece
+            if msg.get("done"):
+                break
+
+
+def ollama_chat(cfg: dict, system: str, user: str, model: str | None = None) -> str:
+    text = "".join(ollama_stream(cfg, system, user, model))
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+
+
+def format_sources(sources: list[dict]) -> str:
+    return "\n".join(f"[{x['tag']}] {x['path']} (p.{x['page']}, {x['doc_type']})" for x in sources)
+
+
+def answer_events(cfg: dict, question: str, searcher: Searcher | None = None, model: str | None = None):
+    """The answer as events, for the chat UI: {"event": "status"|"sources"|"delta"|"done"|"error", ...}."""
+    s = searcher or Searcher(cfg)
+    yield {"event": "status", "message": "Searching the project files"}
+    context, sources = build_context(s, question, cfg["search"]["max_context_chars"])
+    if not context:
+        yield {"event": "delta", "text": "No matching documents were found."}
+        yield {"event": "done"}
+        return
+    yield {"event": "sources", "sources": sources}
+    yield {"event": "status", "message": "Writing the answer"}
+    for piece in ollama_stream(cfg, SYSTEM, f"Sources:\n\n{context}\n\n===\nQuestion: {question}", model):
+        yield {"event": "delta", "text": piece}
+    yield {"event": "done"}
+
+
+def answer(cfg: dict, question: str) -> dict:
+    s = Searcher(cfg)
+    context, sources = build_context(s, question, cfg["search"]["max_context_chars"])
+    if not context:
+        return {"answer": "No matching documents were found.", "context": "", "sources": []}
+    text = ollama_chat(cfg, SYSTEM, f"Sources:\n\n{context}\n\n===\nQuestion: {question}")
+    refs = format_sources(sources)
+    return {"answer": text + ("\n\nSources:\n" + refs if refs else ""), "context": context, "sources": sources}

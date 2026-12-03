@@ -1,0 +1,159 @@
+# LPJ projects RAG (lpj_rag). Every path, threshold, keyword list and model name lives here.
+# Relative paths resolve against this file's folder. Everything runs offline: models load from the
+# local Hugging Face cache, and the source folder is only ever read.
+
+paths:
+  source: "../14. ACN pastoral projects"   # read-only
+  work: "../work"                          # all outputs (extraction cache, SQLite, LanceDB, reports)
+  tessdata: "tessdata"                     # eng, ara, heb, osd traineddata
+  tesseract: "C:/Program Files/Tesseract-OCR/tesseract.exe"
+  soffice: "C:/Program Files/LibreOffice/program/soffice.exe"   # converts legacy .doc
+  bsdtar: "C:/Windows/System32/tar.exe"                        # unpacks .rar (libarchive)
+
+inventory:
+  skip_names: ["thumbs.db", "desktop.ini", ".ds_store"]
+  skip_prefixes: ["~$"]                    # Office lock files
+  documents: [pdf, docx, doc, xlsx, xlsm, txt]
+  images: [jpg, jpeg, png, tif, tiff]
+  archives: [zip, rar]
+
+extract:
+  min_text_chars_per_page: 50     # a page with less text-layer text than this is OCRed
+  workers: 6                      # OCR processes
+  ocr:
+    dpi: 300
+    languages: "eng+ara"          # base languages for every OCRed page
+    # Add a language when the file's path matches (case-insensitive regex).
+    extra_languages_by_path:
+      "israel|hebrew|vmas|st\\.? james|haifa|beer ?sheva": "heb"
+    psm: 3
+  ocr_images: false               # photos are listed on the project card but not OCRed
+  ocr_images_matching: "receipt|invoice|proforma|scan|bank|cheque|slip"   # ...except these
+
+projects:
+  # Folders that group projects rather than being one. The project is the first path segment
+  # below the source that is not a grouping folder (a 4-digit year is always a grouping folder).
+  grouping_folders:
+    - Diocesan
+    - External projects
+    - Israel
+    - Jordan
+    - Palestine
+    - VMAS
+    - Other projects
+    - OLD PROJECTS
+    - YJHP
+    - Recommendation letter
+  # Optional manual fixes: path prefix (relative to source, "/" separators) -> project title.
+  aliases: {}
+  countries:
+    Jordan: ["jordan", "amman", "maghtas", "anjara", "zarqa", "madaba", "fuheis", "karak", "irbid", "aqaba", "baqa"]
+    Palestine: ["palestine", "bethlehem", "beit jala", "beit sahour", "taybeh", "ramallah", "ain arik", "gaza",
+                "jenin", "nablus", "zababdeh", "birzeit", "jifna", "deir rafat", "yjhp"]
+    Israel: ["israel", "haifa", "nazareth", "tel aviv", "jaffa", "beer sheva", "beersheba", "vmas", "hebrew speaking",
+             "st james vicariate", "reineh", "akko", "mount olive"]
+    Cyprus: ["cyprus", "nicosia", "limassol", "larnaca"]
+  entities:
+    YJHP: ["yjhp", "youth of jesus' homeland", "youth of jesus homeland"]
+    JEC Jordan: ["jec", "jecjordan", "general secretariat of christian youth"]
+    St James Vicariate (Hebrew-speaking): ["vmas", "st james vicariate", "st. james vicariate", "hebrew speaking", "hebrew-speaking"]
+    Latin Seminary Beit Jala: ["latin seminary", "seminary beit jala", "seminary"]
+    LPJ Printing Press: ["printing press"]
+    LPJ Schools: ["lpjp school", "school fees", "latin patriarchate schools"]
+    Vocations Office: ["vocations office"]
+    Christ the King Bookstore: ["christ the king bookstore", "bookstore"]
+    Servants of the Lord (Al Maghtas / Anjara): ["servants of the lord", "maghtas", "matara", "anjara"]
+    Terra Sancta College: ["terra sancta"]
+    Projects Development Office: ["projects development office", "projects' development office"]
+  categories:   # first match on the project title, then on its documents
+    vehicle: ["vehicle", "car", "toyota", "hiace", "bus", "van"]
+    solar: ["solar", "photovoltaic", "panneaux solaires"]
+    construction: ["rehab", "restor", "remodel", "renovat", "roof", "wall", "construction", "compound"]
+    equipment: ["equip", "furnish", "machine", "medical equipment", "binding"]
+    study: ["feasibility", "study", "plans"]
+    publication_media: ["book", "printing", "dubbing", "media", "digital", "movies", "publication"]
+    catechesis: ["catechet", "catechis", "formation", "teachers training"]
+    liturgy: ["liturg", "holy week", "sunday serv", "deacons", "acolytes"]
+    scholarship: ["scholarship", "school fees", "tuition"]
+    emergency: ["emergency", "gaza", "war", "relief"]
+    youth_pastoral: ["youth", "camp", "christ the king", "jubilee", "leadership", "retreat", "pilgrimage", "festival"]
+
+classify:
+  # doc_type rules, tried in order; each matches the file name (and, for `text`, the first
+  # 1500 characters). The first rule that matches wins.
+  doc_types:
+    - [ack_of_receipt,      {name: "ack|acknowledg|accus", text: "acknowledge receipt|accus[ée] de r[ée]ception"}]
+    - [acn_approval_letter, {name: "^(jordan|palestine|israel|cyprus)[ _-].*(lat|national|nat)|approval", text: "we are pleased to inform|section middle east|pleased to (inform|let you know)"}]
+    - [project_agreement,   {name: "agreement|contract", text: "project agreement"}]
+    - [application_form,    {name: "application|basic form|form", text: "basic form for applications|this project is:"}]
+    - [endorsement_letter,  {name: "endors|recommend", text: "recommendation letter|endorse"}]
+    - [thank_you_letter,    {name: "thank", text: "thank you for (your|the) (generous|support)"}]
+    - [budget,              {name: "budget", text: "total project budget|budget line"}]
+    - [financial_report,    {name: "financial|summary report|expenses", text: "financial summary|reported period"}]
+    - [narrative_report,    {name: "final report|narrative|report", text: "final report|narrative report"}]
+    - [feasibility_study,   {name: "feasib|study", text: "feasibility study"}]
+    - [project_description, {name: "description|proposal|concept", text: "project description|context|objectives"}]
+    - [quotation,           {name: "quot|offer|devis|estimate", text: "quotation|price offer|quote"}]
+    - [proforma_invoice,    {name: "proforma|pro forma|pro-forma", text: "pro ?forma"}]
+    - [receipt,             {name: "receipt|reçu|recu", text: "receipt|سند قبض|received from"}]
+    - [invoice,             {name: "invoice|facture|fattura|bill", text: "tax invoice|invoice|فاتورة"}]
+    - [bank_document,       {name: "bank|transfer|swift|slip|cheque|check", text: "swift|iban|beneficiary bank|bank transfer"}]
+    - [timeline,            {name: "timeline|schedule|program", text: "timeline|project duration"}]
+    - [plans_drawings,      {name: "plan|drawing|layout"}]
+    - [registration_id,     {name: "licen|registration|passport|id card|card|ownership", text: "registration certificate|license"}]
+    - [photos,              {name: "photo|img|whatsapp|pictures"}]
+    - [correspondence,      {name: "letter|email|fw_|re_|mail", text: "dear |subject:"}]
+  version_markers:            # path regex -> version; first match wins
+    old: "(^|/)old[ _]|/old files/|old projects"
+    amended: "amend|updated|revised|new package"
+    final: "final package|final"
+    draft: "draft"
+  signed_marker: "signed"
+  date_min_year: 2010
+  date_max_year: 2027
+
+chunk:
+  tokenizer: "BAAI/bge-m3"        # measures token lengths; "regex" forces the word counter
+  whole_doc_max_tokens: 800       # a document up to this size is one chunk
+  target_tokens: 450
+  max_tokens: 550
+  overlap_tokens: 60
+  table_rows_per_chunk: 40
+  max_text_chars: 60000           # cap per document (very long OCR output is truncated with a note)
+
+index:
+  sqlite: "lpj.sqlite"
+  lancedb: "lancedb"
+  table: "chunks"
+
+embed:
+  model: "BAAI/bge-m3"
+  device: "auto"
+  batch_size: 16
+  max_seq_length: 1024
+  query_dtype: "bfloat16"   # search/serve only: half the memory (the index is built in float32)
+
+search:
+  candidates: 40          # per retriever, before fusion
+  rrf_k: 60
+  rerank: true
+  reranker: "BAAI/bge-reranker-v2-m3"
+  reranker_dtype: "bfloat16"
+  rerank_top: 30          # fused candidates sent to the reranker
+  top_k: 8                # chunks handed to the LLM
+  max_context_chars: 14000
+
+serve:                             # `python -m lpj_rag serve`, used by the Codex Sentinel "LPJ RAG" tab
+  host: "127.0.0.1"
+  port: 8765
+  allow_remote: false              # true is needed to listen on anything but this machine
+
+llm:
+  host: "http://127.0.0.1:11434"   # local Ollama only
+  model: "gemma4:12b"
+  temperature: 0.1
+  num_ctx: 8192
+  keep_alive: "10m"
+  # Before answering, ask Ollama to unload every other model it holds (e.g. TranslateGemma left
+  # loaded by another tab): Gemma 4 12B needs ~13 GB of free RAM with its context on this CPU machine.
+  unload_other_models: true

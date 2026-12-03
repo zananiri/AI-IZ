@@ -80,9 +80,9 @@ def read_env_local() -> dict[str, str]:
 
 def lpj_pipeline_dir() -> Path:
     """The LPJ pipeline folder: LPJ_RAG_DIR (environment or .env.local), else
-    ../RAG_LPJ/pipeline next to this repo -- the same default scripts/setup.* uses."""
+    RAG_LPJ/pipeline inside this repo -- the same default scripts/setup.* uses."""
     configured = os.environ.get("LPJ_RAG_DIR") or read_env_local().get("LPJ_RAG_DIR")
-    return Path(configured) if configured else REPO_ROOT.parent / "RAG_LPJ" / "pipeline"
+    return Path(configured) if configured else REPO_ROOT / "RAG_LPJ" / "pipeline"
 
 
 def lpj_python(pipeline: Path) -> Path | None:

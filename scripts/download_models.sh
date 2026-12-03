@@ -113,6 +113,28 @@ else
 fi
 echo
 
+echo "== Legal retrieval models (Hugging Face cache): embedder + reranker =="
+# config.yaml legal.retrieval.embedding_model / reranker_model (BAAI/bge-m3, BAAI/bge-reranker-v2-m3);
+# without this they download on the first Legal question.
+if require_module docslides && require_module huggingface_hub; then
+  python - <<'EOF' || SKIPPED+=("Legal retrieval models (bge-m3 / bge-reranker-v2-m3)")
+from huggingface_hub import list_repo_files, snapshot_download
+from docslides.config import get_config
+r = get_config().legal.retrieval
+for repo in [m for m in (r.embedding_model, r.reranker_model) if m]:
+    files = list_repo_files(repo)
+    ignore = ["onnx/*", "*.onnx", "*.onnx_data", "imgs/*", "*.png", "*.jpg"]
+    if any(f.endswith(".safetensors") and "/" not in f for f in files):
+        ignore += ["*.bin", "*.pt", "*.h5", "*.msgpack", "*.ot"]
+    print("downloading", repo, flush=True)
+    snapshot_download(repo, ignore_patterns=ignore)
+EOF
+else
+  echo "[skip] docslides / huggingface_hub not installed in this Python environment."
+  SKIPPED+=("Legal retrieval models")
+fi
+echo
+
 echo "== PaddleOCR PP-OCRv6 / PaddleOCR-VL model weights =="
 if require_module paddleocr; then
   echo "Triggering first-use download for each language (writes to ~/.paddleocr)..."

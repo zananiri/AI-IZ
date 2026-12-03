@@ -584,6 +584,13 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         translator = {"supports_thinking": False, **(translation.get("translator") or {}), **translator_overrides}
         raw = {**raw, "translation": {**translation, "translator": translator}}
 
+    # A case-law index kept outside the repo (setup.* writes it to .env.local when it finds one);
+    # "" turns case law off.
+    if "DOCSLIDES_LEGAL_CASELAW_DIR" in os.environ:
+        legal = raw.get("legal", {})
+        corpus = {**(legal.get("corpus") or {}), "caselaw_dir": os.environ["DOCSLIDES_LEGAL_CASELAW_DIR"] or None}
+        raw = {**raw, "legal": {**legal, "corpus": corpus}}
+
     if os.environ.get("DOCSLIDES_LEGAL_DATA_CONTACT_EMAIL"):
         legal_data = {**(raw.get("legal_data") or {}), "contact_email": os.environ["DOCSLIDES_LEGAL_DATA_CONTACT_EMAIL"]}
         raw = {**raw, "legal_data": legal_data}

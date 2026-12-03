@@ -387,7 +387,14 @@ def _check_language_models() -> list[Check]:
         f"missing: {', '.join(spacy_missing)}" if spacy_missing else ", ".join(langs.spacy_models.values()),
     ))
 
-    stanza_root = Path(os.environ.get("STANZA_RESOURCES_DIR", Path.home() / "stanza_resources"))
+    # Where stanza itself looks: STANZA_RESOURCES_DIR, else its DEFAULT_MODEL_DIR -- in current
+    # releases a per-version folder under the OS cache dir (%LOCALAPPDATA%\StanfordNLP\stanza\Cache\
+    # <ver>\resources on Windows), not ~/stanza_resources.
+    try:
+        from stanza.resources.common import DEFAULT_MODEL_DIR as stanza_default
+    except ImportError:
+        stanza_default = Path.home() / "stanza_resources"
+    stanza_root = Path(os.environ.get("STANZA_RESOURCES_DIR") or stanza_default)
     stanza_missing = [lang for lang in langs.stanza_models.values() if not (stanza_root / lang).is_dir()]
     checks.append(Check(
         "Retrieval & language", "Stanza pipelines",

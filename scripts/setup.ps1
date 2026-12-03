@@ -54,10 +54,21 @@
     .\scripts\setup.ps1
 .PARAMETER LpjPipelineDir
     The Agentic RAG tab's LPJ pipeline (package lpj_rag). Default: $env:LPJ_RAG_DIR, else
-    ..\RAG_LPJ\pipeline next to this repo. Setup creates its .venv, installs
+    RAG_LPJ\pipeline inside this repo. Setup creates its .venv, installs
     requirements-agentic-rag.txt into it and downloads its models; skipped if the folder is missing.
 .PARAMETER SkipAgenticRag
     Skip the Agentic RAG pipeline step.
+.PARAMETER CaseLawDir
+    A built Israeli case-law index (the folder holding lancedb/ and state/, from
+    caselaw/ -- see caselaw/README.md). Default: ./data/israeli_caselaw if built, else the first
+    israeli_caselaw folder found in the usual places (sibling CaseDatabase folders, other drives).
+    Written to .env.local as DOCSLIDES_LEGAL_CASELAW_DIR.
+.PARAMETER SkipEvalJudge
+    Don't pull the evaluation judge model (config.yaml legal.judge_model, gpt-oss:20b, ~13GB).
+    It is only used by the eval scripts, never by the tabs.
+.PARAMETER SkipSystemTools
+    Don't install LibreOffice / Tesseract (they need administrator rights; see
+    scripts/install_system_tools.ps1).
 .EXAMPLE
     .\scripts\setup.ps1 -ModelsDir D:\models -SkipMineru
 .EXAMPLE
@@ -74,13 +85,39 @@ param(
     [string]$OllamaTranslateModel = "",
     [int]$LegalContextLength = 16384,
     [string]$LpjPipelineDir = "",
-    [switch]$SkipAgenticRag
+    [switch]$SkipAgenticRag,
+    [string]$CaseLawDir = "",
+    [switch]$SkipEvalJudge,
+    [switch]$SkipSystemTools
 )
 
 $ErrorActionPreference = "Continue"
 Set-Location (Join-Path $PSScriptRoot "..")
 $RepoRoot = Get-Location
 $Skipped = New-Object System.Collections.Generic.List[string]
+$Notes = New-Object System.Collections.Generic.List[string]
+
+# Paths an earlier run (or the user) put in .env.local: step 5 rewrites the file, so keep them.
+$PrevEnvLocal = @{}
+if (Test-Path ".env.local") {
+    foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $RepoRoot ".env.local"))) {
+        if ($line -match '^\s*([^#=][^=]*)=(.*)$') { $PrevEnvLocal[$Matches[1].Trim().TrimStart([char]0xFEFF)] = $Matches[2].Trim() }
+    }
+}
+# Extra .env.local keys (paths found on this machine), written after step 5 for either backend.
+$ExtraEnv = [ordered]@{}
+
+# Folders a project checkout may live in on this machine: next to this repo, ~/Projects, and
+# <drive>:\Users\*\Projects / <drive>:\Projects on every fixed drive (a copy brought from another PC).
+function Get-ProjectRoots {
+    $roots = @((Split-Path $RepoRoot -Parent), (Join-Path $HOME "Projects"))
+    foreach ($drive in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Root -match '^[A-Z]:\\$' })) {
+        $roots += Join-Path $drive.Root "Projects"
+        $roots += @(Get-ChildItem (Join-Path $drive.Root "Users") -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName "Projects" })
+    }
+    $roots | Where-Object { Test-Path $_ } | Select-Object -Unique
+}
 
 New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
 
@@ -366,6 +403,16 @@ if ($Backend -eq "vllm") {
         $sizeTags = @()
         if ($TotalRamGB -eq 0 -or $TotalRamGB -ge 12) { $sizeTags += @("gemma4:12b", "translategemma:12b") }
         if ($TotalRamGB -eq 0 -or $TotalRamGB -ge 32) { $sizeTags += @("gemma4:31b", "translategemma:27b") }
+        # The eval judge (config.yaml legal.judge_model, gpt-oss:20b): only the eval scripts use it,
+        # but the status page lists it. ~13GB on disk, ~14GB resident.
+        if (-not $SkipEvalJudge) {
+            $judgeTag = $env:DOCSLIDES_LEGAL_JUDGE_MODEL
+            if (-not $judgeTag) { $judgeTag = (& $VenvPy -c "from docslides.config import get_config; print(get_config().legal.judge_model or '')" 2>$null | Select-Object -Last 1) }
+            if ($judgeTag) {
+                if ($TotalRamGB -eq 0 -or $TotalRamGB -ge 16) { $sizeTags += $judgeTag.Trim() }
+                else { $Notes.Add("eval judge $judgeTag not pulled: needs 16GB+ RAM ($TotalRamGB GB here)") }
+            }
+        }
         foreach ($tag in (@($OllamaModel, $OllamaTranslateModel) + $sizeTags | Select-Object -Unique)) {
             Write-Host "Pulling $tag (this is a large download, comparable to the vLLM weights)..."
             ollama pull $tag
@@ -444,6 +491,27 @@ if ($spacyAvailable) {
 }
 Write-Host ""
 
+Write-Host "-- Legal retrieval models (Hugging Face cache): embedder + reranker --"
+# config.yaml legal.retrieval.embedding_model / reranker_model (BAAI/bge-m3, BAAI/bge-reranker-v2-m3).
+# Without this they download on the first Legal question; the Agentic RAG step below also needs
+# them (it shares the cache) but only runs when its pipeline is present.
+$hfScript = @"
+from huggingface_hub import list_repo_files, snapshot_download
+from docslides.config import get_config
+r = get_config().legal.retrieval
+for repo in [m for m in (r.embedding_model, r.reranker_model) if m]:
+    files = list_repo_files(repo)
+    ignore = ["onnx/*", "*.onnx", "*.onnx_data", "imgs/*", "*.png", "*.jpg"]
+    # Both weight formats in the repo: take safetensors only.
+    if any(f.endswith(".safetensors") and "/" not in f for f in files):
+        ignore += ["*.bin", "*.pt", "*.h5", "*.msgpack", "*.ot"]
+    print("downloading", repo, flush=True)
+    snapshot_download(repo, ignore_patterns=ignore)
+"@
+$hfScript | & $VenvPy -
+if ($LASTEXITCODE -ne 0) { $Skipped.Add("Legal retrieval models (bge-m3 / bge-reranker-v2-m3)") }
+Write-Host ""
+
 Write-Host "-- Stanza pipelines (ar, he) --"
 & $VenvPy -c "import stanza" 2>$null
 if ($LASTEXITCODE -eq 0) {
@@ -512,35 +580,63 @@ RecognitionPredictor(FoundationPredictor())
     Write-Host ""
 }
 
-Write-Host "-- Tesseract language packs --"
-if (Get-Command tesseract -ErrorAction SilentlyContinue) {
-    Write-Host "tesseract already installed: $(tesseract --version 2>&1 | Select-Object -First 1)"
-} elseif (Get-Command winget -ErrorAction SilentlyContinue) {
-    Write-Host "Installing via winget (UB-Mannheim build) -- select additional"
-    Write-Host "language packs (fra/spa/ita/deu/ara/heb) in the installer if prompted."
-    winget install --id UB-Mannheim.TesseractOCR -e --accept-source-agreements --accept-package-agreements
-    if ($LASTEXITCODE -ne 0) { $Skipped.Add("tesseract (winget)") }
-} else {
-    Write-Host "[skip] winget not found. Install manually from the UB-Mannheim build:" -ForegroundColor Yellow
-    Write-Host "       https://github.com/UB-Mannheim/tesseract/wiki"
-    Write-Host "       and select the fra/spa/ita/deu/ara/heb language packs."
-    $Skipped.Add("tesseract (manual)")
+Write-Host "-- System tools: LibreOffice (DOCX/PPTX/XLSX -> PDF) + Tesseract OCR and its language data --"
+# Both are machine-wide installers that need administrator rights. From a normal shell winget
+# raised one UAC prompt per installer, and a missed/cancelled/timed-out prompt failed the install
+# (1602 / "canceled by the user") -- so they now run together in ONE elevated step.
+$TessDir = Join-Path $env:ProgramFiles "Tesseract-OCR"
+$TessExe = Join-Path $TessDir "tesseract.exe"
+$SofficeExe = @("$env:ProgramFiles\LibreOffice\program\soffice.exe", "${env:ProgramFiles(x86)}\LibreOffice\program\soffice.exe") |
+    Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+$TessLangs = (& $VenvPy -c "from docslides.config import get_config; print(','.join(sorted(set(get_config().ocr.tesseract.lang_codes.values()) | {'eng'})))" 2>$null | Select-Object -Last 1)
+if (-not $TessLangs) { $TessLangs = "eng,fra,spa,ita,deu,ara,heb" }
+function Get-MissingTessLangs {
+    if (-not (Test-Path $TessExe)) { return @($TessLangs -split ",") }
+    $have = (& $TessExe --list-langs 2>$null | Select-Object -Skip 1 | ForEach-Object { $_.Trim() })
+    @($TessLangs -split "," | Where-Object { $have -notcontains $_ })
 }
-Write-Host ""
-
-Write-Host "-- LibreOffice (needed by MinerU for DOCX/PPTX/XLSX -> PDF conversion) --"
-$sofficeFound = (Get-Command soffice -ErrorAction SilentlyContinue) -or (Test-Path "$env:PROGRAMFILES\LibreOffice\program\soffice.exe")
-if ($sofficeFound) {
-    Write-Host "soffice already installed."
-} elseif ($SkipMineru) {
-    Write-Host "[skip] MinerU extra was skipped (-SkipMineru) -- not needed."
-} elseif (Get-Command winget -ErrorAction SilentlyContinue) {
-    winget install --id TheDocumentFoundation.LibreOffice -e --accept-source-agreements --accept-package-agreements
-    if ($LASTEXITCODE -ne 0) { $Skipped.Add("libreoffice (winget)") }
+$needLibre = -not $SofficeExe
+$missingLangs = Get-MissingTessLangs
+$needTess = $missingLangs.Count -gt 0
+if ($SkipSystemTools) {
+    Write-Host "[skip] -SkipSystemTools" -ForegroundColor Yellow
+    if ($needLibre) { $Skipped.Add("LibreOffice [skipped by request]") }
+    if ($needTess) { $Skipped.Add("Tesseract [skipped by request]") }
+} elseif (-not $needLibre -and -not $needTess) {
+    Write-Host "LibreOffice: $SofficeExe"
+    Write-Host "Tesseract:   $TessExe (languages $TessLangs)"
 } else {
-    Write-Host "[skip] winget not found. Install manually from https://www.libreoffice.org/download/" -ForegroundColor Yellow
-    $Skipped.Add("libreoffice (manual)")
+    $toolArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$(Join-Path $RepoRoot 'scripts\install_system_tools.ps1')`"",
+                  "-Languages", $TessLangs)
+    if (-not $needLibre) { $toolArgs += "-SkipLibreOffice" }
+    if (-not $needTess) { $toolArgs += "-SkipTesseract" }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) {
+        & powershell.exe @toolArgs
+    } else {
+        $toolLog = Join-Path $env:TEMP "docslides-system-tools.log"
+        Remove-Item $toolLog -ErrorAction SilentlyContinue
+        Write-Host ">> Windows will ask for administrator approval (UAC) ONCE, to install" -ForegroundColor Yellow
+        Write-Host ">> $(@(if ($needLibre) {'LibreOffice'}; if ($needTess) {'Tesseract + languages ' + ($missingLangs -join ',')}) -join ' and ')." -ForegroundColor Yellow
+        Write-Host ">> Click Yes -- the prompt may be blinking in the taskbar. This takes a few minutes." -ForegroundColor Yellow
+        try {
+            Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList (@($toolArgs) + @("-Log", "`"$toolLog`""))
+        } catch {
+            Write-Host "[warn] Administrator approval was declined: $_" -ForegroundColor Yellow
+        }
+        if (Test-Path $toolLog) { Get-Content $toolLog | Where-Object { $_ -notmatch '^\*{10,}|^(Windows PowerShell transcript|Start time|End time|Username|RunAs User|Configuration Name|Machine|Host Application|Process ID|PSVersion|PSEdition|PSCompatibleVersions|BuildVersion|CLRVersion|WSManStackVersion|PSRemotingProtocolVersion|SerializationVersion)' } | ForEach-Object { Write-Host "   $_" } }
+    }
+    # Judge by what's on disk now, not by exit codes.
+    $SofficeExe = @("$env:ProgramFiles\LibreOffice\program\soffice.exe", "${env:ProgramFiles(x86)}\LibreOffice\program\soffice.exe") |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $SofficeExe) { $Skipped.Add("LibreOffice: run scripts\install_system_tools.ps1 from an Administrator PowerShell") }
+    $missingLangs = Get-MissingTessLangs
+    if (-not (Test-Path $TessExe)) { $Skipped.Add("Tesseract: run scripts\install_system_tools.ps1 from an Administrator PowerShell") }
+    elseif ($missingLangs.Count -gt 0) { $Skipped.Add("Tesseract language data missing: $($missingLangs -join ', ') (run scripts\install_system_tools.ps1 as Administrator)") }
 }
+# This session (and the processes it starts) sees Tesseract without a new terminal.
+if ((Test-Path $TessExe) -and (($env:Path -split ";") -notcontains $TessDir)) { $env:Path = "$env:Path;$TessDir" }
 Write-Host ""
 
 # ---------------------------------------------------------------------------
@@ -639,9 +735,14 @@ Write-Host ""
 # requirements-agentic-rag.txt; its models must already be in the Hugging Face cache because
 # lpj_rag runs with HF_HUB_OFFLINE=1. Vector store: LanceDB, under RAG_LPJ/work.
 Write-Host "== [extra] Agentic RAG (LPJ pipeline: venv, frameworks, models) ==" -ForegroundColor Cyan
+$InRepoLpjDir = Join-Path $RepoRoot "RAG_LPJ\pipeline"
 if (-not $LpjPipelineDir) {
-    $LpjPipelineDir = if ($env:LPJ_RAG_DIR) { $env:LPJ_RAG_DIR } else { Join-Path (Split-Path $RepoRoot -Parent) "RAG_LPJ\pipeline" }
+    # -LpjPipelineDir, else LPJ_RAG_DIR (environment), else RAG_LPJ\pipeline inside this repo (its
+    # home: archive, pipeline and index live there, git-ignored but for the code), else an earlier
+    # .env.local's LPJ_RAG_DIR (a pipeline kept elsewhere).
+    $LpjPipelineDir = if ($env:LPJ_RAG_DIR) { $env:LPJ_RAG_DIR } elseif (Test-Path (Join-Path $InRepoLpjDir "lpj_rag")) { $InRepoLpjDir } elseif ($PrevEnvLocal["LPJ_RAG_DIR"]) { $PrevEnvLocal["LPJ_RAG_DIR"] } else { $InRepoLpjDir }
 }
+if (Test-Path $LpjPipelineDir) { $LpjPipelineDir = (Resolve-Path $LpjPipelineDir).Path }
 if ($SkipAgenticRag) {
     Write-Host "[skip] -SkipAgenticRag" -ForegroundColor Yellow
     $Skipped.Add("Agentic RAG pipeline [skipped by request]")
@@ -650,35 +751,91 @@ if ($SkipAgenticRag) {
     $Skipped.Add("Agentic RAG pipeline (not found at $LpjPipelineDir)")
 } else {
     Write-Host "pipeline: $LpjPipelineDir"
+    # The launcher finds the pipeline through LPJ_RAG_DIR in .env.local when it isn't inside this repo.
+    if ($LpjPipelineDir -ne [System.IO.Path]::GetFullPath($InRepoLpjDir)) {
+        $ExtraEnv["LPJ_RAG_DIR"] = $LpjPipelineDir
+    }
     $LpjVenv = Join-Path $LpjPipelineDir ".venv"
     $LpjPy = Join-Path $LpjVenv "Scripts\python.exe"
-    if (-not (Test-Path $LpjPy)) {
-        & $PythonExe @PythonArgs -m venv $LpjVenv
-    }
-    & $LpjPy -m ensurepip --upgrade *>$null
+    $LpjRoot = Split-Path $LpjPipelineDir -Parent    # RAG_LPJ: pipeline\ plus work\ (index, reports)
     $lpjOk = $true
-    # No NVIDIA GPU: the CPU torch wheel (~200MB instead of ~2.5GB of CUDA libraries).
-    & $LpjPy -c "import torch" 2>$null
-    if ($LASTEXITCODE -ne 0 -and -not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-        & $LpjPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-        if ($LASTEXITCODE -ne 0) { $lpjOk = $false }
+
+    # A RAG_LPJ folder brought from another PC or an earlier Windows install is still owned by
+    # that account: this one can only read it, so the venv can't be rebuilt nor work\ written.
+    # Take ownership of it (one UAC prompt), as the system tools step does for its installs.
+    function Test-Writable([string]$Dir) {
+        $probe = Join-Path $Dir ".setup_write_test"
+        try { [System.IO.File]::WriteAllText($probe, ""); Remove-Item $probe -Force; return $true } catch { return $false }
     }
-    & $LpjPy -m pip install -r (Join-Path $RepoRoot "requirements-agentic-rag.txt")
-    if ($LASTEXITCODE -ne 0) { $lpjOk = $false }
+    if (-not (Test-Writable $LpjPipelineDir) -or ((Test-Path $LpjVenv) -and -not (Test-Writable $LpjVenv))) {
+        $me = "$env:USERDOMAIN\$env:USERNAME"
+        Write-Host "[fix] $LpjRoot belongs to another Windows account (copied from another PC or an old" -ForegroundColor Yellow
+        Write-Host "      install) -- $me can only read it. Taking ownership; this can take a few minutes." -ForegroundColor Yellow
+        $grant = "takeown /f `"$LpjRoot`" /r /d y >nul 2>&1 & icacls `"$LpjRoot`" /grant `"${me}:(OI)(CI)F`" /t /c /q >nul 2>&1"
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isAdmin) {
+            cmd.exe /c $grant
+        } else {
+            Write-Host ">> Windows will ask for administrator approval (UAC) to take ownership of $LpjRoot -- click Yes." -ForegroundColor Yellow
+            try { Start-Process cmd.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "/c $grant" }
+            catch { Write-Host "[warn] Administrator approval was declined: $_" -ForegroundColor Yellow }
+        }
+        if (-not (Test-Writable $LpjPipelineDir) -or ((Test-Path $LpjVenv) -and -not (Test-Writable $LpjVenv))) {
+            Write-Host "[fail] $LpjRoot is still read-only for $me." -ForegroundColor Red
+            $Skipped.Add("Agentic RAG: $LpjRoot is owned by another account -- from an Administrator prompt run: takeown /f `"$LpjRoot`" /r /d y; icacls `"$LpjRoot`" /grant `"${me}:(OI)(CI)F`" /t /c /q -- then re-run setup")
+            $lpjOk = $false
+        }
+    }
+
+    # A venv copied from another PC (or made by a Python since uninstalled) still has python.exe,
+    # but it points at a base interpreter that isn't here ("No Python at ..."): rebuild it.
+    if ($lpjOk -and (Test-Path $LpjPy)) {
+        & $LpjPy -c "import sys" *>$null
+        if ($LASTEXITCODE -ne 0) {
+            $venvHome = (Get-Content (Join-Path $LpjVenv "pyvenv.cfg") -ErrorAction SilentlyContinue | Select-String '^home\s*=' | Select-Object -First 1)
+            Write-Host "[fix] $LpjVenv doesn't run on this machine ($venvHome) -- recreating it." -ForegroundColor Yellow
+            Remove-Item $LpjVenv -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $LpjPy) {
+                Write-Host "[fail] couldn't delete $LpjVenv (a file in use? close the app and re-run)." -ForegroundColor Red
+                $Skipped.Add("Agentic RAG: delete $LpjVenv by hand (close the app first), then re-run setup")
+                $lpjOk = $false
+            }
+        }
+    }
+    if ($lpjOk -and -not (Test-Path $LpjPy)) {
+        & $PythonExe @PythonArgs -m venv $LpjVenv
+        if (-not (Test-Path $LpjPy)) { $lpjOk = $false; $Skipped.Add("Agentic RAG: couldn't create $LpjVenv") }
+    }
+    if ($lpjOk) {
+        & $LpjPy -m ensurepip --upgrade *>$null
+        # No NVIDIA GPU: the CPU torch wheel (~200MB instead of ~2.5GB of CUDA libraries).
+        & $LpjPy -c "import torch" 2>$null
+        if ($LASTEXITCODE -ne 0 -and -not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+            & $LpjPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+            if ($LASTEXITCODE -ne 0) { $lpjOk = $false }
+        }
+        & $LpjPy -m pip install -r (Join-Path $RepoRoot "requirements-agentic-rag.txt")
+        if ($LASTEXITCODE -ne 0) { $lpjOk = $false }
+        if (-not $lpjOk) { $Skipped.Add("Agentic RAG frameworks: $LpjPy -m pip install -r requirements-agentic-rag.txt") }
+    }
     if (-not $lpjOk) {
-        $Skipped.Add("Agentic RAG frameworks: $LpjPy -m pip install -r requirements-agentic-rag.txt")
+        Write-Host "[skip] Agentic RAG models and answer model -- the pipeline's venv isn't ready (see above)." -ForegroundColor Yellow
     } else {
         Write-Host "-- Agentic RAG models (Hugging Face cache): bge-m3, bge-reranker-v2-m3 --"
         $lpjModels = @"
 import os, sys
 os.environ.pop("HF_HUB_OFFLINE", None)
 import yaml
-from huggingface_hub import snapshot_download
+from huggingface_hub import list_repo_files, snapshot_download
 cfg = yaml.safe_load(open(os.path.join(sys.argv[1], "config.yaml"), encoding="utf-8"))
 repos = {cfg["embed"]["model"], cfg["search"]["reranker"], cfg["chunk"]["tokenizer"]} - {"regex"}
 for repo in sorted(repos):
     print("downloading", repo, flush=True)
-    snapshot_download(repo, allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "sentencepiece*", "1_Pooling/*"])
+    # bge-m3 ships only pytorch_model.bin, the reranker only model.safetensors: take the .bin when a
+    # repo has no safetensors, or the embedder has no weights once lpj_rag runs offline.
+    weights = "*.safetensors" if any(f.endswith(".safetensors") for f in list_repo_files(repo)) else "*.bin"
+    snapshot_download(repo, allow_patterns=["*.json", weights, "*.model", "*.txt", "sentencepiece*", "1_Pooling/*"])
 print(cfg["llm"]["model"])
 "@
         $lpjOut = $lpjModels | & $LpjPy - $LpjPipelineDir
@@ -697,7 +854,7 @@ print(cfg["llm"]["model"])
             }
         }
     }
-    if (-not (Test-Path "C:\Program Files\Tesseract-OCR\tesseract.exe")) {
+    if (-not (Test-Path $TessExe)) {
         Write-Host "[note] the LPJ index build OCRs with Tesseract (paths.tesseract in its config.yaml)." -ForegroundColor Yellow
     }
     $lpjIndex = Join-Path (Split-Path $LpjPipelineDir -Parent) "work\lancedb"
@@ -708,6 +865,45 @@ print(cfg["llm"]["model"])
 Write-Host ""
 
 # ---------------------------------------------------------------------------
+# Legal tab case law: config.yaml legal.corpus.caselaw_dir (./data/israeli_caselaw). The index is
+# built on Kaggle/Colab (caselaw/README.md), not here -- setup only finds an existing one.
+Write-Host "== [extra] Case-law index ==" -ForegroundColor Cyan
+function Test-CaseLawIndex([string]$Dir) { $Dir -and (Test-Path (Join-Path $Dir "lancedb")) -and (Test-Path (Join-Path $Dir "state\chunk.done.json")) }
+$DefaultCaseLaw = Join-Path $RepoRoot "data\israeli_caselaw"
+if (-not $CaseLawDir) {
+    $CaseLawDir = @($env:DOCSLIDES_LEGAL_CASELAW_DIR, $PrevEnvLocal["DOCSLIDES_LEGAL_CASELAW_DIR"], $DefaultCaseLaw) |
+        Where-Object { Test-CaseLawIndex $_ } | Select-Object -First 1
+}
+if (-not $CaseLawDir) {
+    $CaseLawDir = Get-ProjectRoots | ForEach-Object { (Join-Path $_ "CaseDatabase\israeli_caselaw"), (Join-Path $_ "israeli_caselaw") } |
+        Where-Object { Test-CaseLawIndex $_ } | Select-Object -First 1
+}
+if (Test-CaseLawIndex $CaseLawDir) {
+    $CaseLawDir = (Resolve-Path $CaseLawDir).Path
+    Write-Host "case-law index: $CaseLawDir"
+    if ($CaseLawDir -ne (Resolve-Path $DefaultCaseLaw -ErrorAction SilentlyContinue).Path) { $ExtraEnv["DOCSLIDES_LEGAL_CASELAW_DIR"] = $CaseLawDir }
+} else {
+    Write-Host "[skip] No built case-law index found (pass -CaseLawDir, or unzip the ingest's output to data\israeli_caselaw)." -ForegroundColor Yellow
+    $Skipped.Add("Case-law index: build it on Kaggle (caselaw/README.md) and unzip to data\israeli_caselaw, or pass -CaseLawDir")
+}
+Write-Host ""
+
+# Paths found on this machine go into .env.local for either backend (gui\launcher.py applies every key).
+if ($ExtraEnv.Count -gt 0) {
+    $envPath = Join-Path $RepoRoot ".env.local"
+    $lines = if (Test-Path $envPath) { @([System.IO.File]::ReadAllLines($envPath) | Where-Object { $_ -notmatch "^($(@($ExtraEnv.Keys) -join '|'))=" -and $_.Trim() }) } else { @() }
+    $lines += @($ExtraEnv.Keys | ForEach-Object { "$_=$($ExtraEnv[$_])" })
+    [System.IO.File]::WriteAllText($envPath, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding $false))
+    foreach ($k in $ExtraEnv.Keys) { Write-Host "wrote $k=$($ExtraEnv[$k]) to .env.local" }
+    Write-Host ""
+}
+
+if (-not (Test-Path (Join-Path $RepoRoot "assets\templates\default.potx"))) {
+    $Notes.Add("No slide template at assets\templates\default.potx -- decks use python-pptx's blank default (copy your .potx there)")
+}
+
+# ---------------------------------------------------------------------------
+foreach ($note in $Notes) { Write-Host "[note] $note" -ForegroundColor Yellow }
 if ($Skipped.Count -eq 0) {
     Write-Host "Done. Everything installed and downloaded successfully." -ForegroundColor Green
 } else {

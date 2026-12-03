@@ -13,7 +13,10 @@ PaddleOCR are deliberately not used for Hebrew -- neither ships a Hebrew model.
 from __future__ import annotations
 
 import io
+import os
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from docslides.config import get_config
@@ -91,6 +94,16 @@ class PaddleOCREngine:
         return OCRResult(text="\n".join(lines), mean_confidence=mean_conf, engine=self.name)
 
 
+def _point_pytesseract_at_install(pytesseract) -> None:
+    """pytesseract runs plain `tesseract`; a Windows install that isn't on PATH yet (a terminal
+    opened before setup added it) lives in Program Files -- the same fallback system_status uses."""
+    if shutil.which(pytesseract.pytesseract.tesseract_cmd):
+        return
+    default = Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Tesseract-OCR" / "tesseract.exe"
+    if default.exists():
+        pytesseract.pytesseract.tesseract_cmd = str(default)
+
+
 class TesseractEngine:
     """Lightweight CPU fallback for any configured language."""
 
@@ -101,6 +114,7 @@ class TesseractEngine:
         import pytesseract
         from PIL import Image
 
+        _point_pytesseract_at_install(pytesseract)
         lang_codes = get_config().ocr.tesseract.lang_codes
         tess_lang = lang_codes.get(lang, "eng")
         image = Image.open(io.BytesIO(png_bytes))

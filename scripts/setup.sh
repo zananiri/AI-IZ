@@ -41,10 +41,11 @@
 #   SKIP_HEAVY_OCR=1  skip paddleocr/paddlepaddle/surya-ocr (large, slow to
 #                     build on some platforms)
 #   LPJ_RAG_DIR       the Agentic RAG tab's LPJ pipeline (package lpj_rag).
-#                     default: ../RAG_LPJ/pipeline next to this repo. Setup creates
+#                     default: RAG_LPJ/pipeline inside this repo. Setup creates
 #                     its .venv, installs requirements-agentic-rag.txt into it and
 #                     downloads its models; skipped if the folder is missing.
 #   SKIP_AGENTIC_RAG=1  skip that step
+#   SKIP_EVAL_JUDGE=1   don't pull the eval judge model (legal.judge_model, gpt-oss:20b)
 
 set -uo pipefail  # no -e: one missing optional package must not kill every later step
 
@@ -235,6 +236,12 @@ else
     SIZE_TAGS=()
     if [ "$TOTAL_RAM_GB" -eq 0 ] || [ "$TOTAL_RAM_GB" -ge 12 ]; then SIZE_TAGS+=("gemma4:12b" "translategemma:12b"); fi
     if [ "$TOTAL_RAM_GB" -eq 0 ] || [ "$TOTAL_RAM_GB" -ge 32 ]; then SIZE_TAGS+=("gemma4:31b" "translategemma:27b"); fi
+    # The eval judge (config.yaml legal.judge_model, gpt-oss:20b, ~13GB): only the eval scripts
+    # use it, but the status page lists it. SKIP_EVAL_JUDGE=1 skips it.
+    if [ "${SKIP_EVAL_JUDGE:-0}" != "1" ] && { [ "$TOTAL_RAM_GB" -eq 0 ] || [ "$TOTAL_RAM_GB" -ge 16 ]; }; then
+      JUDGE_TAG="${DOCSLIDES_LEGAL_JUDGE_MODEL:-$(python -c "from docslides.config import get_config; print(get_config().legal.judge_model or '')" 2>/dev/null | tail -1)}"
+      [ -n "$JUDGE_TAG" ] && SIZE_TAGS+=("$JUDGE_TAG")
+    fi
     for tag in $(printf '%s\n' "$OLLAMA_MODEL" "$OLLAMA_TRANSLATE_MODEL" ${SIZE_TAGS[@]+"${SIZE_TAGS[@]}"} | awk '!seen[$0]++'); do
       echo "Pulling $tag (this is a large download, comparable to the vLLM weights)..."
       ollama pull "$tag" || {
@@ -328,7 +335,7 @@ echo
 # requirements-agentic-rag.txt; its models must already be in the Hugging Face cache because
 # lpj_rag runs with HF_HUB_OFFLINE=1. Vector store: LanceDB, under RAG_LPJ/work.
 echo "== [extra] Agentic RAG (LPJ pipeline: venv, frameworks, models) =="
-LPJ_DIR="${LPJ_RAG_DIR:-$(dirname "$REPO_ROOT")/RAG_LPJ/pipeline}"
+LPJ_DIR="${LPJ_RAG_DIR:-$REPO_ROOT/RAG_LPJ/pipeline}"
 if [ "${SKIP_AGENTIC_RAG:-0}" = "1" ]; then
   echo "[skip] SKIP_AGENTIC_RAG=1"
   SKIPPED+=("Agentic RAG pipeline [skipped by request]")
@@ -338,6 +345,12 @@ elif [ ! -d "$LPJ_DIR/lpj_rag" ]; then
 else
   echo "pipeline: $LPJ_DIR"
   LPJ_PY="$LPJ_DIR/.venv/bin/python"
+  # A venv copied from another machine still has bin/python, pointing at a base interpreter
+  # that isn't here: rebuild it.
+  if [ -x "$LPJ_PY" ] && ! "$LPJ_PY" -c "import sys" >/dev/null 2>&1; then
+    echo "[fix] $LPJ_DIR/.venv doesn't run on this machine -- recreating it."
+    rm -rf "$LPJ_DIR/.venv"
+  fi
   [ -x "$LPJ_PY" ] || "$PYTHON_BIN" -m venv "$LPJ_DIR/.venv"
   "$LPJ_PY" -m ensurepip --upgrade >/dev/null 2>&1
   LPJ_OK=1
@@ -354,12 +367,15 @@ else
 import os, sys
 os.environ.pop("HF_HUB_OFFLINE", None)
 import yaml
-from huggingface_hub import snapshot_download
+from huggingface_hub import list_repo_files, snapshot_download
 cfg = yaml.safe_load(open(os.path.join(sys.argv[1], "config.yaml"), encoding="utf-8"))
 repos = {cfg["embed"]["model"], cfg["search"]["reranker"], cfg["chunk"]["tokenizer"]} - {"regex"}
 for repo in sorted(repos):
     print("downloading", repo, file=sys.stderr, flush=True)
-    snapshot_download(repo, allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "sentencepiece*", "1_Pooling/*"])
+    # bge-m3 ships only pytorch_model.bin, the reranker only model.safetensors: take the .bin when a
+    # repo has no safetensors, or the embedder has no weights once lpj_rag runs offline.
+    weights = "*.safetensors" if any(f.endswith(".safetensors") for f in list_repo_files(repo)) else "*.bin"
+    snapshot_download(repo, allow_patterns=["*.json", weights, "*.model", "*.txt", "sentencepiece*", "1_Pooling/*"])
 print(cfg["llm"]["model"])
 EOF
 )"; then

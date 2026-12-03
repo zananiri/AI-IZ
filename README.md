@@ -193,6 +193,48 @@ After setup, use **`gui/DocSlides.bat`** (Windows) or **`gui/DocSlides.command`*
 from a desktop window -- see [gui/launcher.py](gui/launcher.py). It reads
 `.env.local` automatically.
 
+`setup.ps1` finds Python 3.10-3.12 on PATH, through the `py` launcher, or in
+the standard python.org install folders (`%LOCALAPPDATA%\Programs\Python\Python3xx`,
+`C:\Program Files\Python3xx`), so an install made without "Add to PATH" still works.
+
+### Copy the data folders by hand (not in git)
+
+> [!IMPORTANT]
+> **The vector databases and case files are git-ignored: a fresh clone has none
+> of them, and the Legal tab answers without retrieval until they are in place.**
+> Copy these folders from an existing install (same relative path under the
+> project root) after running setup:
+
+| Copy this folder | Size | What it is | Without it |
+|---|---|---|---|
+| **`data/legal_corpus_vectordb/`** (`laws/`, `procedural_rules/`, `_build_info.json`) | ~2.8 GB | Bulk Israeli-law corpus (Chroma, bge-m3): 88,651 + 117,026 chunks. The Legal tab's default source. | Legal tab answers with no statutes |
+| **`data/legal_vectordb/`** | ~2 MB | Signed index of reviewed law texts (`source: signed_index`) | Signed-index mode is empty |
+| **`data/legal/`** (`sources/`, `audit/`, `staging/`, `eval/`) | ~9 MB | Official texts + `.meta.json` sidecars behind the signed index, the answer audit log, eval sandbox | Signed index can't be rebuilt; audit history lost |
+| **`data/legal_case_files_vectordb/`** | ~1 MB | Index of the attorney's case files (`case_files` collection) | Case-files chat is empty until re-indexed |
+| **`legal_data/<matter folders>`** | varies | The case files themselves (privileged -- never push them) | Re-indexing has nothing to read |
+
+Optional: `data/uploads/` (uploaded documents), `data/glossaries/`. Not needed:
+`data/llm_trace/`, `data/outputs/`, `data/cache/`, a stray `data/chroma.sqlite3`.
+
+Copy on Windows with robocopy (exit code 1 means "files copied"):
+
+```powershell
+$src = "D:\path\to\old\AI-IZ"      # the existing install
+foreach ($d in "data\legal_corpus_vectordb", "data\legal_vectordb", "data\legal_case_files_vectordb", "data\legal", "legal_data") {
+    robocopy "$src\$d" ".\$d" /E /COPY:DAT /R:1 /W:1 /NP /NFL /NDL
+}
+```
+
+The corpus was built with **chromadb 1.5.9** (see `_build_info.json`); open it
+with the same version. To check every store opens:
+
+```powershell
+.venv\Scripts\python.exe -c "import chromadb; [print(p, c.name, c.count()) for p in ('data/legal_corpus_vectordb/laws','data/legal_corpus_vectordb/procedural_rules','data/legal_vectordb','data/legal_case_files_vectordb') for c in chromadb.PersistentClient(path=p).list_collections()]"
+```
+
+Instead of copying the corpus you can install it from the Kaggle notebook's
+`legal_corpus_vectordb.zip`: `python scripts/legal_data/install_corpus.py legal_corpus_vectordb.zip`.
+
 ### 1. Install (manual)
 
 ```bash

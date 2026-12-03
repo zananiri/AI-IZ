@@ -86,34 +86,46 @@ New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
 
 # ---------------------------------------------------------------------------
 Write-Host "== [1/7] Locating Python (3.10-3.12) ==" -ForegroundColor Cyan
-$PythonBin = $null
-foreach ($cand in @("py -3.11", "py -3.10", "py -3.12", "python", "python3")) {
-    $parts = $cand.Split(" ")
-    $exe = $parts[0]
-    $exeArgs = $parts[1..($parts.Length - 1)]
-    $cmd = Get-Command $exe -ErrorAction SilentlyContinue
-    if ($cmd) {
-        try {
-            $ver = & $exe @exeArgs -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
-            if ($ver -in @("3.10", "3.11", "3.12")) {
-                $PythonBin = $cand
-                break
-            }
-        } catch {}
+$PythonExe = $null    # executable (name on PATH or full path)
+$PythonArgs = @()     # leading args, e.g. "-3.11" for the py launcher
+# PATH first, then the standard python.org install folders: an install made
+# without "Add to PATH" (or a terminal opened before installing) has no
+# python/py on PATH, only the Microsoft Store stub.
+$candidates = [System.Collections.Generic.List[object[]]]::new()
+foreach ($v in @("3.11", "3.10", "3.12")) { $candidates.Add(@("py", "-$v")) }
+$candidates.Add(@("python")); $candidates.Add(@("python3"))
+$installRoots = @("$env:LOCALAPPDATA\Programs\Python", "$env:ProgramFiles", "${env:ProgramFiles(x86)}", "C:\")
+foreach ($v in @("311", "310", "312")) {
+    foreach ($root in $installRoots) {
+        if ($root) { $candidates.Add(@((Join-Path $root "Python$v\python.exe"))) }
     }
 }
-if (-not $PythonBin) {
+$launcher = "$env:LOCALAPPDATA\Programs\Python\Launcher\py.exe"
+foreach ($v in @("3.11", "3.10", "3.12")) { $candidates.Add(@($launcher, "-$v")) }
+foreach ($cand in $candidates) {
+    $exe = $cand[0]
+    $exeArgs = @($cand | Select-Object -Skip 1)
+    if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
+    try {
+        $ver = & $exe @exeArgs -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
+        if ($ver -in @("3.10", "3.11", "3.12")) {
+            $PythonExe = $exe
+            $PythonArgs = $exeArgs
+            break
+        }
+    } catch {}
+}
+if (-not $PythonExe) {
     Write-Host "[fatal] No Python 3.10-3.12 found. Install from https://python.org and re-run." -ForegroundColor Red
     exit 1
 }
-Write-Host "using $PythonBin"
+Write-Host "using $PythonExe $($PythonArgs -join ' ')"
 Write-Host ""
 
 # ---------------------------------------------------------------------------
 Write-Host "== [2/7] Creating virtual environment (.venv) ==" -ForegroundColor Cyan
 if (-not (Test-Path ".venv")) {
-    $parts = $PythonBin.Split(" ")
-    & $parts[0] $parts[1..($parts.Length - 1)] -m venv .venv
+    & $PythonExe @PythonArgs -m venv .venv
 }
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 # Repair pip via ensurepip rather than "pip install --upgrade pip": upgrading
@@ -641,8 +653,7 @@ if ($SkipAgenticRag) {
     $LpjVenv = Join-Path $LpjPipelineDir ".venv"
     $LpjPy = Join-Path $LpjVenv "Scripts\python.exe"
     if (-not (Test-Path $LpjPy)) {
-        $parts = $PythonBin.Split(" ")
-        & $parts[0] $parts[1..($parts.Length - 1)] -m venv $LpjVenv
+        & $PythonExe @PythonArgs -m venv $LpjVenv
     }
     & $LpjPy -m ensurepip --upgrade *>$null
     $lpjOk = $true

@@ -18,6 +18,14 @@ for in another language is rewritten by Gemma 4 in the text's own language,
 then translated by TranslateGemma. Both paths stream over the same job's SSE queue (status events during
 slide generation, reasoning_delta/content_delta for normal chat text) so the
 UI only needs one event handler -- see ui/gradio_app.py's `_stream_job`.
+
+The server keeps no chat state: every /api/chat request carries the whole
+conversation (`messages`, the user's new turn last) and, for a follow-up about
+a document attached earlier in the same chat, that document again
+(`attachment_from_earlier_turn`). `_conversation` turns it into the turns Gemma 4
+sees -- the last few, within a share of the context window -- so a follow-up
+("and the second point?", "make that into a PDF", "translate it into French")
+is answered in the context of the chat, not on its own.
 """
 
 from __future__ import annotations
@@ -80,8 +88,13 @@ def _fit_to_token_budget(text: str, max_tokens: int) -> str:
 
 
 class ChatRequest(BaseModel):
-    messages: list[dict]  # [{"role": "user"|"assistant"|"system", "content": str}]
+    # The whole conversation, oldest first, the user's new turn last:
+    # [{"role": "user"|"assistant"|"system", "content": str}]
+    messages: list[dict]
     attachment_path: str | None = None  # server-side path from a prior /api/upload call
+    # True when attachment_path was attached on an earlier turn of this chat and is sent again so
+    # follow-ups can refer to it; False when it was attached to this message.
+    attachment_from_earlier_turn: bool = False
     model_size: str | None = None  # the UI's model-size choice (config.model_sizes); None = the configured models
 
 
@@ -92,6 +105,68 @@ class ToneRewriteRequest(BaseModel):
     professionalism: int
     creativity: int
     model_size: str | None = None  # the UI's model-size choice (config.model_sizes); None = the configured models
+
+
+# The earlier turns sent to the model with each new message: at most this many messages (user and
+# assistant), and no more than this share of the context window -- the oldest are dropped first.
+_HISTORY_MAX_MESSAGES = 12
+_HISTORY_TOKEN_FRACTION = 0.25
+
+
+def _conversation(messages: list[dict]) -> list[ChatMessage]:
+    """The chat as Gemma 4 should see it: user/assistant turns only (system messages and empty
+    ones dropped), consecutive messages of one role joined -- the chat template wants them to
+    alternate, and a stopped answer can leave two user turns in a row -- starting with a user
+    turn, and only the last few earlier turns, within their token budget. The user's new turn
+    (the last message) is always kept."""
+    turns: list[ChatMessage] = []
+    for m in messages:
+        role, content = m.get("role"), str(m.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        if turns and turns[-1].role == role:
+            turns[-1] = ChatMessage(role=role, content=f"{turns[-1].content}\n\n{content}")
+        else:
+            turns.append(ChatMessage(role=role, content=content))
+    if not turns:
+        return []
+    *earlier, latest = turns
+    earlier = earlier[-_HISTORY_MAX_MESSAGES:]
+    budget = int(get_config().llm.max_model_len * _HISTORY_TOKEN_FRACTION)
+    while earlier and (earlier[0].role != "user" or sum(count_tokens(t.content) for t in earlier) > budget):
+        earlier = earlier[1:]
+    return [*earlier, latest]
+
+
+def _transcript(turns: list[ChatMessage]) -> str:
+    """Earlier turns as plain text, for a prompt that takes the conversation as material."""
+    return "\n\n".join(f"{'User' if t.role == 'user' else 'Assistant'}: {t.content}" for t in turns)
+
+
+def _last_answer(turns: list[ChatMessage]) -> str:
+    return next((t.content for t in reversed(turns) if t.role == "assistant"), "")
+
+
+# "Translate it / that / your answer": a short request pointing back at the chat, with no text of its own.
+_BACK_REFERENCE = re.compile(
+    r"\b(it|that|this|above|answer|reply|response|last|previous|lo|eso|esto|esa|respuesta|anterior)\b"
+    r"|זה|זאת|התשובה|הקודם|ذلك|هذا|هذه|الجواب|الإجابة|السابق",
+    re.IGNORECASE,
+)
+
+
+def _refers_to_last_answer(message: str, text: str) -> bool:
+    """Whether a translation request means the chat's last answer: nothing is left once the
+    instruction is taken out, or the whole message is a few words pointing back at the chat."""
+    if not text:
+        return True
+    message = message.strip()
+    return text == message and len(message.split()) <= 8 and bool(_BACK_REFERENCE.search(message))
+
+
+# A message this long is new material pasted into the chat: a document attached on an earlier turn
+# is then left out, so "translate / summarize this" means the pasted text, not that document.
+_PASTED_MATERIAL_CHARS = 1000
 
 
 # Long pasted text: the classifier sees its start and end, where the instruction usually sits.
@@ -130,14 +205,18 @@ def _is_small_talk(message: str, has_attachment: bool) -> bool:
             and len(message.split()) <= _SMALL_TALK_MAX_WORDS and not _REQUEST_WORDS.search(message))
 
 
-async def _classify_intent(client, user_message: str, has_attachment: bool) -> ChatIntent:
+async def _classify_intent(
+    client, user_message: str, has_attachment: bool, attached_earlier: bool = False
+) -> ChatIntent:
     if _is_small_talk(user_message, has_attachment):
         return ChatIntent(wants_slides=False)
-    material = (
-        "The user has attached a document to this chat and sent a request about it."
-        if has_attachment
-        else "The user sent a chat message, which may include a block of pasted text."
-    )
+    if attached_earlier:
+        material = ("Earlier in this chat the user attached a document, which is still the chat's "
+                    "attached document; they sent a follow-up request.")
+    elif has_attachment:
+        material = "The user has attached a document to this chat and sent a request about it."
+    else:
+        material = "The user sent a chat message, which may include a block of pasted text."
     return await client.complete_json(
         [
             ChatMessage(
@@ -271,14 +350,24 @@ def _requested_file(intent: ChatIntent, has_attachment: bool) -> str | None:
 
 
 async def _generate_file(
-    job_id: str, client, fmt: str, request: str, lang: str, document_text: str | None
+    job_id: str,
+    client,
+    fmt: str,
+    request: str,
+    lang: str,
+    document_text: str | None,
+    earlier: list[ChatMessage] | None = None,
 ) -> None:
+    """`earlier` are the chat's earlier turns, so "make that into a PDF" builds the file from them."""
     label = FORMAT_LABELS[fmt]
     await event_bus.publish_status(job_id, f"Writing the {label} ({LANGUAGE_NAMES.get(lang, lang)})")
     if document_text:
         budget = int(get_config().llm.max_model_len * _ATTACHMENT_CONTEXT_TOKEN_FRACTION)
         document_text = _fit_to_token_budget(document_text, budget)
-    spec = await generate_spec(client, fmt, request, lang, _IDENTITY_PROMPT, document_text)
+    conversation = _transcript(earlier) if earlier else None
+    spec = await generate_spec(
+        client, fmt, request, lang, _IDENTITY_PROMPT, document_text, conversation=conversation
+    )
     await event_bus.publish_status(job_id, f"Building the {label}")
     output_path = build_document(spec, fmt, lang, job_id)
     job_outputs[job_id] = str(output_path)
@@ -289,8 +378,15 @@ async def _run_chat_turn(job_id: str, req: ChatRequest) -> None:
     client = get_client()
     try:
         user_message = req.messages[-1]["content"] if req.messages and req.messages[-1]["role"] == "user" else ""
+        conversation = _conversation(req.messages)
+        earlier = conversation[:-1]
+        if req.attachment_from_earlier_turn and len(user_message) >= _PASTED_MATERIAL_CHARS:
+            req = req.model_copy(update={"attachment_path": None, "attachment_from_earlier_turn": False})
         await event_bus.publish_status(job_id, "Reading your request")
-        intent = await _classify_intent(client, user_message, has_attachment=bool(req.attachment_path))
+        intent = await _classify_intent(
+            client, user_message, has_attachment=bool(req.attachment_path),
+            attached_earlier=req.attachment_from_earlier_turn,
+        )
         if intent.document_format == "none" and not intent.wants_slides:
             fallback = _explicit_file_format(user_message)
             if fallback:
@@ -303,7 +399,7 @@ async def _run_chat_turn(job_id: str, req: ChatRequest) -> None:
 
             if file_format:
                 lang = target_lang or doc_lang or "en"
-                await _generate_file(job_id, client, file_format, user_message, lang, document_text)
+                await _generate_file(job_id, client, file_format, user_message, lang, document_text, earlier)
                 return
 
             if intent.wants_slides or intent.document_format == "pptx":
@@ -339,25 +435,25 @@ async def _run_chat_turn(job_id: str, req: ChatRequest) -> None:
                         f"{document_text}\n--- DOCUMENT END ---"
                     ),
                 ),
-                *[ChatMessage(role=m["role"], content=m["content"]) for m in req.messages],
+                *conversation,
             ]
         else:
             if file_format:
                 lang = target_lang or detect_language(user_message) or "en"
-                await _generate_file(job_id, client, file_format, user_message, lang, None)
+                await _generate_file(job_id, client, file_format, user_message, lang, None, earlier)
                 return
 
             if intent.wants_translation and target_lang:
                 text = _text_to_translate(user_message, intent.instruction)
+                if _refers_to_last_answer(user_message, text):
+                    # "Translate that into French": nothing pasted, so it's the last answer.
+                    text = _last_answer(earlier) or text
                 if text:
                     await _stream_translation(job_id, client, text, None, target_lang)
                     return
 
             source_lang = detect_language(user_message)
-            messages = [
-                ChatMessage(role="system", content=_IDENTITY_PROMPT),
-                *[ChatMessage(role=m["role"], content=m["content"]) for m in req.messages],
-            ]
+            messages = [ChatMessage(role="system", content=_IDENTITY_PROMPT), *conversation]
             # A turn with no attachment can still carry a large block of pasted
             # text (paste-to-rewrite/summarize) as the latest user message --
             # cap it the same way an attachment's extracted text is capped,

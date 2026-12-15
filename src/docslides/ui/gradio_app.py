@@ -14,6 +14,7 @@ independently (see docker-compose.yml).
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import re
@@ -209,6 +210,8 @@ def _reset_session(request: gr.Request) -> None:
     session = getattr(request, "session_hash", None)
     if not session:
         return
+    for key in [key for key in _ATTACHED if key[0] == session]:
+        _ATTACHED.pop(key, None)
     try:
         with httpx.Client(timeout=10) as client:
             client.post(f"{API_BASE_URL}/api/sessions/{session}/cancel")
@@ -353,6 +356,69 @@ def _upload_file(file_path: str) -> dict:
 _FILE_KINDS = {".pptx": "presentation", ".xlsx": "Excel workbook", ".pdf": "PDF"}
 
 
+# ---------------------------------------------------------------------------
+# One conversation per chat. The backend keeps no chat state: each message is sent with the
+# chat's earlier turns (as the chat shows them, minus what the UI adds around the model's words),
+# and a document attached earlier in the chat is sent again with follow-ups about it -- until
+# another one is attached, the chat is cleared, or the page is reloaded.
+# ---------------------------------------------------------------------------
+
+# The document attached most recently in each chat, per page (Gradio session) and tab:
+# {"path": server-side path, "name": original file name}.
+_ATTACHED: dict[tuple[str, str], dict] = {}
+
+_ATTACHMENT_MARK = "📎 "
+
+
+def _chat_key(request: gr.Request | None, tab: str) -> tuple[str, str] | None:
+    session = getattr(request, "session_hash", None)
+    return (session, tab) if session else None
+
+
+def _chat_attachment(files: list, history: list, request: gr.Request | None, tab: str) -> tuple[dict | None, bool]:
+    """The document this message is about, and whether it was attached on an earlier turn: the
+    file attached to the message (uploaded now, and remembered for the chat), else the one attached
+    earlier in this chat -- as long as its message is still in the chat (clearing the chat drops it)."""
+    key = _chat_key(request, tab)
+    if files:
+        attachment = _upload_file(files[0])
+        if key:
+            _ATTACHED[key] = attachment
+        return attachment, False
+    attachment = _ATTACHED.get(key) if key else None
+    if attachment and any(
+        m.get("role") == "user" and _message_text(m.get("content")).startswith(f"{_ATTACHMENT_MARK}{attachment['name']}")
+        for m in history or []
+    ):
+        return attachment, True
+    if key:
+        _ATTACHED.pop(key, None)
+    return None, False
+
+
+def _is_ui_note(part: str) -> bool:
+    """A paragraph the chat adds to an answer rather than the model's own words: a progress
+    placeholder ("_Working..._"), a stop note, an error line."""
+    part = part.strip()
+    return part.startswith(("⚠️", "_⏹")) or (part.startswith("_") and part.endswith("..._"))
+
+
+def _chat_history(history: list) -> list[dict]:
+    """The chat's earlier messages, oldest first, as the backend takes them -- {"role", "content"}
+    with the text only (the backend joins, trims and caps them: api/routes_chat._conversation)."""
+    messages = []
+    for m in history or []:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _message_text(m.get("content")).strip()
+        if role == "assistant":
+            text = "\n\n".join(part for part in text.split("\n\n") if part.strip() and not _is_ui_note(part))
+        if text:
+            messages.append({"role": role, "content": text})
+    return messages
+
+
 def _stream_job(job_id: str, history: list, rtl_hint: bool):
     """`history` must already include the user's turn as the last entry, in
     Gradio's "messages" format (`gr.Chatbot` in Gradio 6.x only accepts
@@ -426,32 +492,36 @@ def _stream_job(job_id: str, history: list, rtl_hint: bool):
 def send_chat_message(message: dict, history: list, size: str | None = None, request: gr.Request = None):
     """`message` is a `gr.MultimodalTextbox` payload: `{"text": str, "files":
     [local_path, ...]}`. Attachments are picked via that box's own attach
-    button rather than a separate upload widget, and are per-message (no
-    cross-turn "stays attached" state) -- upload happens here, right before
-    the turn is sent."""
+    button rather than a separate upload widget -- upload happens here, right
+    before the turn is sent. The message goes with the chat's earlier turns,
+    and follow-ups with the document attached earlier in the chat
+    (_chat_attachment), so the conversation carries on in the same chat."""
     text = (message.get("text") or "").strip()
     files = message.get("files") or []
     if not text and not files:
         yield history, gr.update(), gr.update(), gr.update()
         return
 
-    attachment = _upload_file(files[0]) if files else None
+    earlier = _chat_history(history)
+    attachment, attached_earlier = _chat_attachment(files, history, request, "general")
 
     display_message = text
-    if attachment:
+    if attachment and not attached_earlier:
         display_message = f"📎 {attachment['name']}\n\n{text}" if text else f"📎 {attachment['name']}"
     history = history + [{"role": "user", "content": display_message}]
 
     payload: dict = {
         "messages": [
+            *earlier,
             {
                 "role": "user",
                 "content": text or f"(No message -- I just attached {attachment['name'] if attachment else 'a file'}.)",
-            }
+            },
         ]
     }
     if attachment:
         payload["attachment_path"] = attachment["path"]
+        payload["attachment_from_earlier_turn"] = attached_earlier
     payload["model_size"] = size
 
     job_id = _start_job("chat", payload, request, "general")
@@ -737,6 +807,27 @@ def _case_files_history(history: list) -> list[dict]:
     return messages[-6:]
 
 
+def _legal_question_history(history: list) -> list[dict]:
+    """The earlier Question-mode turns in the Legal chat, as user/assistant messages: the question
+    without its attachment line, the answer without the escalation, coverage gaps, notes and
+    disclaimer the bubble adds. Case analysis and Case files chat turns are left out."""
+    messages: list[dict] = []
+    for question, reply in itertools.pairwise(history):
+        q_text = _message_text(question.get("content")).strip()
+        if (question.get("role") != "user" or reply.get("role") != "assistant"
+                or q_text.startswith((f"🗂️ **{LEGAL_MODE_CASE}**", _FILES_MARKER))):
+            continue
+        if q_text.startswith(_ATTACHMENT_MARK):
+            name, _, rest = q_text.partition("\n\n")
+            q_text = rest.strip() or f"(Review {name[len(_ATTACHMENT_MARK):]} against the applicable law.)"
+        parts = [part for part in _message_text(reply.get("content")).split("\n\n")
+                 if part.strip() and not part.startswith(("_", "⚠️", "**Coverage gaps:**"))]
+        if q_text and parts:
+            messages += [{"role": "user", "content": q_text},
+                         {"role": "assistant", "content": "\n\n".join(parts)}]
+    return messages[-6:]
+
+
 def index_case_files(matter: str | None):
     """The 🔄 button in Case files chat mode: indexes new and changed files in legal_data/."""
     gr.Info("Indexing legal_data/ -- new and changed files only. This can take a few minutes.")
@@ -778,11 +869,15 @@ def send_legal_message(
         yield from _send_case_files_question(text, history, size, matter, request)
         return
 
-    attachment = _upload_file(files[0]) if files else None
     case_mode = mode == LEGAL_MODE_CASE
+    if case_mode:
+        attachment, attached_earlier = (_upload_file(files[0]) if files else None), False
+    else:  # a question follows up on the chat's earlier questions, and on a document attached earlier
+        attachment, attached_earlier = _chat_attachment(files, history, request, "legal")
+    earlier = [] if case_mode else _legal_question_history(history)
 
     display_message = text
-    if attachment:
+    if attachment and not attached_earlier:
         display_message = f"📎 {attachment['name']}\n\n{text}" if text else f"📎 {attachment['name']}"
     if case_mode:
         display_message = f"🗂️ **{LEGAL_MODE_CASE}**\n\n{display_message}"
@@ -792,7 +887,7 @@ def send_legal_message(
         content = text  # empty is fine: the attached documents are then the whole case file
     else:
         content = text or f"(No question -- I just attached {attachment['name'] if attachment else 'a file'}. Review it against the applicable Israeli law.)"
-    payload: dict = {"messages": [{"role": "user", "content": content}], "model_size": size}
+    payload: dict = {"messages": [*earlier, {"role": "user", "content": content}], "model_size": size}
     if attachment:
         payload["attachment_path"] = attachment["path"]
 
@@ -1124,21 +1219,41 @@ def _link_lpj_citations(answer: str, sources: list[dict]) -> str:
     return re.sub(r"\[(S\d+)\]", lambda m: f"[[{m[1]}]]({urls[m[1]]})" if m[1] in urls else m[0], answer)
 
 
+def _lpj_history(history: list) -> list[dict]:
+    """The Agentic RAG chat's earlier question/answer pairs, for the service's follow-ups: the
+    answers without their citation links, stop notes and error lines; stopped or failed turns left out."""
+    pairs = []
+    for question, reply in itertools.pairwise(history or []):
+        if question.get("role") != "user" or reply.get("role") != "assistant":
+            continue
+        answer = _chat_turns([reply])
+        answer_text = "\n\n".join(part for part in (answer[0][1] if answer else "").split("\n\n")
+                                    if part.strip() and not _is_ui_note(part))
+        q_text = _message_text(question.get("content")).strip()
+        if q_text and answer_text:
+            pairs.append({"question": q_text, "answer": answer_text})
+    return pairs[-3:]
+
+
 def send_lpj_message(text: str, history: list, size: str | None = None, request: gr.Request = None):
     """Streams the service's events (lpj_rag/serve.py: status, sources, delta, done, error) into the
-    chat. Outputs: chatbot, message box, sources panel, status line."""
+    chat. Outputs: chatbot, message box, sources panel, status line. The question goes with the
+    chat's last few question/answer pairs, so a follow-up ("and its final report?") is searched
+    and answered in the context of the conversation."""
     text = (text or "").strip()
     if not text:
         yield history, gr.update(), gr.update(), gr.update()
         return
     choice = get_config().model_sizes.get(size or "") if _sizes_selectable() else None
+    earlier = _lpj_history(history)
     history = history + [{"role": "user", "content": text}, {"role": "assistant", "content": ""}]
     answer, sources_md, sources = "", _LPJ_NO_SOURCES, []
     yield history, "", sources_md, "🔌 Connecting..."
     try:
         with httpx.Client(timeout=httpx.Timeout(10, read=None)) as client:
             with client.stream("POST", f"{LPJ_RAG_URL}/ask",
-                               json={"question": text, "model": choice.model if choice else None}) as resp:
+                               json={"question": text, "history": earlier,
+                                     "model": choice.model if choice else None}) as resp:
                 resp.raise_for_status()
                 if key := _running_key(request, "lpj"):
                     _RUNNING[key] = resp  # Stop closes it

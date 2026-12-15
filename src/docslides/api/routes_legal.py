@@ -10,6 +10,11 @@
     "citations" event with the footnotes (law, section, effective range,
     relation, verified or not), and a "legal_report" event with the spec
     section 9 output (research memorandum, escalation, coverage gaps).
+    `messages` carries the earlier Question-mode turns of the chat, the new
+    question last: a follow-up ("and the deadline to appeal?") is first
+    rewritten into a question that stands on its own, then answered by the
+    same grounded pipeline. A document attached earlier in the chat comes
+    again as `attachment_path`.
   * POST /api/legal-case: the same, for a case instead of a question
     (legal/pipeline.run_case_turn) -- the answer is a paralegal work file
     ending in a recommended next step, streamed over the same events, so
@@ -30,6 +35,7 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 
+import structlog
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -37,7 +43,15 @@ from sse_starlette.sse import EventSourceResponse
 from docslides.api.events import SESSION_HEADER, Event, event_bus
 from docslides.legal import case_files
 from docslides.legal.pipeline import LegalTurnResult, run_case_turn, run_legal_turn
-from docslides.llm.client import model_size
+from docslides.llm.client import (
+    ChatMessage,
+    LLMCallSite,
+    SamplingParams,
+    get_legal_orchestrator_client,
+    model_size,
+)
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["legal"])
 
@@ -57,6 +71,58 @@ class LegalChatRequest(BaseModel):
 
 TurnFn = Callable[..., Awaitable[LegalTurnResult]]
 
+# A follow-up is read with the last few question/answer pairs of the chat, each answer cut short.
+_FOLLOWUP_TURNS = 3
+_FOLLOWUP_ANSWER_CHARS = 1500
+
+_FOLLOWUP_PROMPT = (
+    "You rewrite the user's latest message in a legal research chat so that it can be researched on "
+    "its own. Use the earlier turns only to resolve what the latest message refers to (pronouns, "
+    "\"that law\", \"the deadline\", \"and in the case of...\"): name the law, article, situation "
+    "or document it is about. If it already stands on its own, or starts a new topic, return it "
+    "unchanged. Keep its language and its wording otherwise; do not answer it. Return only the "
+    "rewritten question."
+)
+
+
+def _question_pairs(messages: list[dict]) -> list[tuple[str, str]]:
+    """The user/assistant pairs of `messages` (the earlier turns, the UI sends them in pairs)."""
+    return [
+        (str(q.get("content") or "").strip(), str(a.get("content") or "").strip())
+        for q, a in zip(messages[::2], messages[1::2])
+        if q.get("role") == "user" and a.get("role") == "assistant" and q.get("content") and a.get("content")
+    ]
+
+
+async def _standalone_question(question: str, earlier: list[dict]) -> str:
+    """`question` rewritten with the chat's earlier turns so it can be researched on its own --
+    the pipeline plans, retrieves and verifies from the question alone. Unchanged with no earlier
+    turns, or when the rewrite fails or runs away."""
+    pairs = _question_pairs(earlier)[-_FOLLOWUP_TURNS:]
+    if not pairs or not question.strip():
+        return question
+    transcript = "\n\n".join(
+        f"User: {q}\nAssistant: {a[:_FOLLOWUP_ANSWER_CHARS]}{'...' if len(a) > _FOLLOWUP_ANSWER_CHARS else ''}"
+        for q, a in pairs
+    )
+    try:
+        rewritten = await get_legal_orchestrator_client().complete_text(
+            [
+                ChatMessage(role="system", content=_FOLLOWUP_PROMPT),
+                ChatMessage(role="user", content=f"Earlier turns:\n{transcript}\n\nLatest message:\n{question}"),
+            ],
+            LLMCallSite("legal_followup"),
+            sampling=SamplingParams(temperature=0.0, max_tokens=400),
+            enable_thinking=False,
+        )
+    except Exception as exc:  # noqa: BLE001 -- the question is still answered, as asked
+        logger.warning("legal_followup_failed", error=str(exc))
+        return question
+    rewritten = rewritten.strip().strip('"').strip()
+    if not rewritten or len(rewritten) > 3 * len(question) + 600:
+        return question
+    return rewritten
+
 
 async def _run_turn(job_id: str, req: LegalChatRequest, turn: TurnFn) -> None:
     try:
@@ -64,6 +130,12 @@ async def _run_turn(job_id: str, req: LegalChatRequest, turn: TurnFn) -> None:
 
         async def status(message: str) -> None:
             await event_bus.publish_status(job_id, message)
+
+        if turn is run_legal_turn and req.messages[:-1]:
+            await status("Reading the question in the context of the conversation")
+            asked, text = text, await _standalone_question(text, req.messages[:-1])
+            if text != asked:
+                await status(f"Researching: {text}")
 
         kwargs: dict = {"attachment_path": req.attachment_path}
         if req.documents:

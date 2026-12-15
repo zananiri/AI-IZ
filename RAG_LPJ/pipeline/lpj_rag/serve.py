@@ -4,7 +4,8 @@ with the index without importing this package or its dependencies.
   GET  /health  -> {"ok": true, "projects": n, "documents": n, "chunks": n, "built_at": "..."}
                    (counts only, never document content)
   GET  /file?path=<source path as listed in the sources>  -> the original file, inline
-  POST /ask     {"question": str, "model": str | null}
+  POST /ask     {"question": str, "history": [{"question": str, "answer": str}] | null, "model": str | null}
+                (history: the chat's earlier turns, oldest first, so follow-ups are understood)
                 -> newline-delimited JSON events: status, sources, delta, done, error
 
 Binds to 127.0.0.1 by default and refuses any other address unless serve.allow_remote is true.
@@ -162,7 +163,9 @@ def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> No
                 send({"event": "status", "message": "Waiting for another question to finish"})
                 lock.acquire()
             try:
-                for event in answer_events(cfg, question, searcher(), req.get("model")):
+                history = [t for t in (req.get("history") or [])
+                           if isinstance(t, dict) and t.get("question") and t.get("answer")]
+                for event in answer_events(cfg, question, searcher(), req.get("model"), history):
                     send(event)
             except (BrokenPipeError, ConnectionResetError):
                 pass                                # the page was closed

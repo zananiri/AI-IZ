@@ -76,7 +76,10 @@ async def generate_spec(
     lang: str,
     identity_prompt: str,
     document_text: str | None = None,
+    conversation: str | None = None,
 ) -> BaseModel:
+    """`conversation` is the chat so far, as text: the request can refer to it ("make that into a
+    PDF"), so the file is built from what was said."""
     language = LANGUAGE_NAMES.get(lang, lang)
     system = (
         f"{identity_prompt}\n\nThe user asked you to create a {FORMAT_LABELS[fmt]}. "
@@ -87,6 +90,12 @@ async def generate_spec(
         system += (
             "\n\nBase the content on the attached document; its extracted text follows.\n"
             f"--- DOCUMENT START ---\n{document_text}\n--- DOCUMENT END ---"
+        )
+    if conversation:
+        system += (
+            "\n\nThe request comes in the middle of a conversation and may refer to it (\"that\", "
+            "\"the plan above\"); when it does, build the content from it. The conversation so far:\n"
+            f"--- CONVERSATION START ---\n{conversation}\n--- CONVERSATION END ---"
         )
     messages = [
         ChatMessage(role="system", content=system),

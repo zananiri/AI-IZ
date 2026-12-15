@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from .refs import query_ref_tokens
 from .search import Searcher
 
 NUMERIC = re.compile(r"how much|how many|total|sum|amount|budget|cost|spent|grant|funded|funding|eur\b|€|jod|nis|"
@@ -114,9 +115,11 @@ def _ollama_error(e: urllib.error.HTTPError, model: str) -> RuntimeError:
     return RuntimeError(f"Ollama error {e.code} for {model}: {detail[:300] or e.reason}")
 
 
-def ollama_stream(cfg: dict, system: str, user: str, model: str | None = None):
+def ollama_stream(cfg: dict, system: str, user: str, model: str | None = None, history: list[dict] | None = None):
     """Yields the answer's text pieces as Ollama streams them. `think` is sent as false: Gemma 4
-    reasons by default otherwise, which is slow and spends the context on hidden tokens."""
+    reasons by default otherwise, which is slow and spends the context on hidden tokens.
+    `history` are earlier chat messages ({"role", "content"}) placed between the system prompt and
+    `user`."""
     lcfg = cfg["llm"]
     _check_local(lcfg["host"])
     model = model or lcfg["model"]
@@ -124,7 +127,8 @@ def ollama_stream(cfg: dict, system: str, user: str, model: str | None = None):
         unload_other_models(cfg, model)
     body = json.dumps({"model": model, "stream": True, "think": False, "keep_alive": lcfg.get("keep_alive", "5m"),
                        "options": {"temperature": lcfg["temperature"], "num_ctx": lcfg["num_ctx"]},
-                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
+                       "messages": [{"role": "system", "content": system}, *(history or []),
+                                    {"role": "user", "content": user}]})
     req = urllib.request.Request(lcfg["host"].rstrip("/") + "/api/chat", data=body.encode(),
                                  headers={"Content-Type": "application/json"})
     try:
@@ -154,18 +158,47 @@ def format_sources(sources: list[dict]) -> str:
     return "\n".join(f"[{x['tag']}] {x['path']} (p.{x['page']}, {x['doc_type']})" for x in sources)
 
 
-def answer_events(cfg: dict, question: str, searcher: Searcher | None = None, model: str | None = None):
-    """The answer as events, for the chat UI: {"event": "status"|"sources"|"delta"|"done"|"error", ...}."""
+# Follow-ups: the last few turns go to the model, each answer cut to this many characters (the
+# sources take most of the context window: search.max_context_chars, llm.num_ctx).
+HISTORY_TURNS = 3
+HISTORY_ANSWER_CHARS = 1200
+
+
+def search_query(question: str, history: list[dict] | None) -> str:
+    """What to search for. A follow-up that names no project, ACN or GA number of its own ("and
+    its final report?") is searched together with the previous question, which named it."""
+    if not history or query_ref_tokens(question):
+        return question
+    return f"{history[-1]['question']}\n{question}"
+
+
+def history_messages(history: list[dict] | None) -> list[dict]:
+    """The earlier turns as chat messages for the model, answers shortened."""
+    messages = []
+    for turn in (history or [])[-HISTORY_TURNS:]:
+        answer = turn["answer"]
+        if len(answer) > HISTORY_ANSWER_CHARS:
+            answer = answer[:HISTORY_ANSWER_CHARS] + " ..."
+        messages += [{"role": "user", "content": turn["question"]}, {"role": "assistant", "content": answer}]
+    return messages
+
+
+def answer_events(cfg: dict, question: str, searcher: Searcher | None = None, model: str | None = None,
+                  history: list[dict] | None = None):
+    """The answer as events, for the chat UI: {"event": "status"|"sources"|"delta"|"done"|"error", ...}.
+    `history` are the chat's earlier turns ({"question", "answer"}, oldest first): the follow-up is
+    searched with the previous question when it names no project itself, and the model sees them."""
     s = searcher or Searcher(cfg)
     yield {"event": "status", "message": "Searching the project files"}
-    context, sources = build_context(s, question, cfg["search"]["max_context_chars"])
+    context, sources = build_context(s, search_query(question, history), cfg["search"]["max_context_chars"])
     if not context:
         yield {"event": "delta", "text": "No matching documents were found."}
         yield {"event": "done"}
         return
     yield {"event": "sources", "sources": sources}
     yield {"event": "status", "message": "Writing the answer"}
-    for piece in ollama_stream(cfg, SYSTEM, f"Sources:\n\n{context}\n\n===\nQuestion: {question}", model):
+    for piece in ollama_stream(cfg, SYSTEM, f"Sources:\n\n{context}\n\n===\nQuestion: {question}", model,
+                               history_messages(history)):
         yield {"event": "delta", "text": piece}
     yield {"event": "done"}
 

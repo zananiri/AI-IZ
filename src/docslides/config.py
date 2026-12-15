@@ -39,6 +39,8 @@ class ThinkingDefaults(BaseModel):
     legal_case_document: bool = False
     # Chat over the attorney's own case files (legal/case_files.py): a grounded answer from excerpts.
     legal_case_files_chat: bool = False
+    # A Legal-tab follow-up question rewritten to stand on its own (api/routes_legal.py).
+    legal_followup: bool = False
     legal_research_memo: bool = False
     legal_draft: bool = False
     legal_citation_verification: bool = False

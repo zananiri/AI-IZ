@@ -396,6 +396,26 @@ but disabled. `scripts/setup.*` pull the 12B tags when the host has 12GB+ of RAM
 with 32GB+. A size whose model isn't pulled answers with Ollama's "model not found" error;
 `ollama pull <tag>` fixes it.
 
+### One conversation per chat
+
+Each chat keeps its conversation until you clear it (the chat's 🗑 button) or reload the page.
+The server keeps no chat state. Every message goes with the chat's earlier turns, so a follow-up
+("and the second point?", "make that into a PDF", "translate it into French") is understood in
+context:
+
+- **General GPT**: the earlier turns go to the model, the most recent ones first, up to 12 messages
+  and a quarter of the context window (`src/docslides/api/routes_chat.py`, `_conversation`). A
+  document attached with 📎 stays attached for follow-ups until you attach another one or clear
+  the chat. If you paste a long new text instead, it replaces that document for the turn. Asking
+  for a file or a translation without new text works on what was said: "make that into a PDF"
+  builds the file from the conversation, and "translate that" translates the last answer.
+- **Legal GPT** (Question mode): a follow-up is first rewritten, with the last three
+  question/answer pairs, into a question that stands on its own. The grounded pipeline then
+  plans, searches and verifies that question as usual, and the chat shows it as
+  "Researching: ..." while it runs (`src/docslides/api/routes_legal.py`, `_standalone_question`). A
+  document attached to an earlier question stays attached, as in General GPT. Case analysis
+  turns are not part of a question's conversation. In the **Agentic RAG** tab the last three question/answer pairs go to the LPJ service; a follow-up that names no project, ACN or GA number is searched together with the previous question.
+
 ### Refreshing the page stops its running requests
 
 Refreshing or closing the page cancels everything that page still had running on the server:

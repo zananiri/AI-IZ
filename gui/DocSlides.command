@@ -3,10 +3,18 @@
 # Prefers the project venv's python; falls back to python3 on PATH.
 #
 # First run: macOS may refuse to execute this until you right-click it and
-# choose "Open" once (Gatekeeper), or run: chmod +x gui/DocSlides.command
+# choose "Open" once (Gatekeeper).
 
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# What scripts/setup.sh installed with Homebrew (Ollama, Tesseract, LibreOffice...) and the Ollama
+# app's own command, on PATH even when this window's shell didn't load them.
+for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  if [ -x "$brew" ]; then eval "$("$brew" shellenv)"; break; fi
+done
+if ! command -v ollama >/dev/null 2>&1 && [ -x /Applications/Ollama.app/Contents/Resources/ollama ]; then
+  export PATH="/Applications/Ollama.app/Contents/Resources:$PATH"
+fi
 REPO_ROOT="$(cd .. && pwd)"
 VENV_PY="$REPO_ROOT/.venv/bin/python"
 

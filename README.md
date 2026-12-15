@@ -193,6 +193,19 @@ After setup, use **`gui/DocSlides.bat`** (Windows) or **`gui/DocSlides.command`*
 from a desktop window -- see [gui/launcher.py](gui/launcher.py). It reads
 `.env.local` automatically.
 
+**On a Mac**, open Terminal in the project folder and run `./scripts/setup.sh` there the first
+time: it can then ask for your password. It uses Homebrew (https://brew.sh) for the system
+tools and installs Homebrew first if it is missing, with Apple's Command Line Tools. Homebrew
+then installs **Python 3.11** (when no 3.10-3.12 is found), **Tk** (the launcher's window:
+`python-tk@3.x`), **Ollama**, **Tesseract** with the language data `config.yaml` OCRs with
+(`tesseract-lang`), **LibreOffice**. It also adds Homebrew to `~/.zprofile`, so
+`gui/DocSlides.command` and the app find those tools. Ollama's settings (one loaded model,
+flash attention, q8_0 KV cache) go to `~/.zshrc`, and a LaunchAgent
+(`~/Library/LaunchAgents/local.ollama-env.plist`) sets them again at every login for the
+Ollama app. The Agentic RAG step also fills `RAG_LPJ/pipeline/tessdata/` (eng, ara, heb, osd) from Homebrew's Tesseract data, and the LPJ pipeline finds Tesseract, LibreOffice and `bsdtar` on PATH when its `config.yaml` paths (Windows ones) don't exist. `setup.sh` looks for Python on PATH and in Homebrew's and python.org's
+install folders. The first time you open `gui/DocSlides.command`, right-click it and choose
+**Open** (Gatekeeper).
+
 `setup.ps1` finds Python 3.10-3.12 on PATH, through the `py` launcher, or in
 the standard python.org install folders (`%LOCALAPPDATA%\Programs\Python\Python3xx`,
 `C:\Program Files\Python3xx`), so an install made without "Add to PATH" still works.

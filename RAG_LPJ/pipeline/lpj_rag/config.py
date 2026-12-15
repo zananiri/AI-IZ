@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -83,5 +84,20 @@ def paths_for(cfg: dict) -> Paths:
     return paths
 
 
+# Where a tool lives when the configured path (config.yaml's are Windows paths) isn't on this machine:
+# macOS app bundles that don't put their command on PATH. Anything else is looked up on PATH.
+_TOOL_FALLBACKS = {
+    "soffice": ["/Applications/LibreOffice.app/Contents/MacOS/soffice"],
+    "bsdtar": ["/usr/bin/bsdtar", "/usr/bin/tar"],
+}
+
+
 def tool(cfg: dict, name: str) -> str:
-    return str(_resolve(cfg["paths"][name]))
+    """The command for `name` (tesseract, soffice, bsdtar): the path in config.yaml when it exists,
+    else the one on PATH (Homebrew on macOS, the distro's on Linux), else a known install location.
+    Falls back to the configured path, so a missing tool fails with that path in the error."""
+    configured = _resolve(cfg["paths"][name])
+    if configured.exists():
+        return str(configured)
+    found = shutil.which(name) or next((p for p in _TOOL_FALLBACKS.get(name, []) if Path(p).exists()), None)
+    return found or str(configured)

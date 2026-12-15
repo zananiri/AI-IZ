@@ -39,7 +39,13 @@
 #                     still works without it via the PyMuPDF fallback;
 #                     DOCX/PPTX/XLSX/image ingestion will not.
 #   SKIP_HEAVY_OCR=1  skip paddleocr/paddlepaddle/surya-ocr (large, slow to
-#                     build on some platforms)
+#                     build on some platforms); the Tesseract bindings are
+#                     still installed
+#
+# macOS: Homebrew (https://brew.sh) installs the system tools -- Python 3.11
+# when no 3.10-3.12 is found (with Tk, for the gui/*.command launcher),
+# Ollama, Tesseract and its language data, LibreOffice. Run this script in Terminal the first time: if
+# Homebrew is missing it is installed, which asks for your Mac password once.
 #   LPJ_RAG_DIR       the Agentic RAG tab's LPJ pipeline (package lpj_rag).
 #                     default: RAG_LPJ/pipeline inside this repo. Setup creates
 #                     its .venv, installs requirements-agentic-rag.txt into it and
@@ -57,16 +63,77 @@ mkdir -p "$MODELS_DIR"
 SKIPPED=()
 OS_NAME="$(uname -s)"
 
+# Homebrew's own environment, from where it installs (Apple Silicon, then Intel). A shell opened
+# from Finder (gui/*.command) or a fresh install may not have it on PATH yet.
+brew_shellenv() {
+  local b
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$b" ]; then eval "$("$b" shellenv)"; return 0; fi
+  done
+  return 1
+}
+
+if [ "$OS_NAME" = "Darwin" ]; then
+  echo "== [0/7] macOS: Homebrew and the Command Line Tools =="
+  command -v brew >/dev/null 2>&1 || brew_shellenv || true
+  if ! command -v brew >/dev/null 2>&1; then
+    if [ -t 0 ]; then
+      echo "Installing Homebrew (https://brew.sh) -- it asks for your Mac password once and"
+      echo "installs Apple's Command Line Tools with it..."
+      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || true
+      brew_shellenv || true
+    fi
+    if ! command -v brew >/dev/null 2>&1; then
+      echo "[skip] Homebrew is not installed, so Ollama, Tesseract and LibreOffice can't be either."
+      echo "       Open Terminal, run this script there (it installs Homebrew), or install it from https://brew.sh."
+      SKIPPED+=("Homebrew: run ./scripts/setup.sh in Terminal (or install from https://brew.sh), then re-run")
+    fi
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    echo "homebrew: $(brew --prefix)"
+    # Every new Terminal -- and so gui/*.command and the app it starts -- finds the tools Homebrew installs.
+    if ! grep -qs "brew shellenv" "$HOME/.zprofile"; then
+      echo "eval \"\$($(brew --prefix)/bin/brew shellenv)\"" >> "$HOME/.zprofile"
+      echo "added Homebrew to ~/.zprofile"
+    fi
+  fi
+  if ! xcode-select -p >/dev/null 2>&1; then
+    echo "[note] Apple's Command Line Tools are missing (compilers for Python packages without a wheel)."
+    echo "       A dialog asks to install them: accept, let it finish, then re-run this script."
+    xcode-select --install >/dev/null 2>&1 || true
+    SKIPPED+=("Xcode Command Line Tools: accept the install dialog (or run: xcode-select --install), then re-run")
+  fi
+  echo
+fi
+
 echo "== [1/7] Locating Python (3.10-3.12) =="
 PYTHON_BIN=""
-for cand in python3.12 python3.11 python3.10 python3 python; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    ver="$("$cand" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null)"
-    case "$ver" in
-      3.10|3.11|3.12) PYTHON_BIN="$cand"; break ;;
-    esac
-  fi
-done
+# PATH first, then where Homebrew and the python.org installer put them on macOS (a shell opened
+# from Finder may not have those on PATH).
+PY_CANDIDATES=(python3.12 python3.11 python3.10 python3 python)
+if [ "$OS_NAME" = "Darwin" ]; then
+  for v in 3.12 3.11 3.10; do
+    PY_CANDIDATES+=("/opt/homebrew/bin/python$v" "/usr/local/bin/python$v"
+                    "/Library/Frameworks/Python.framework/Versions/$v/bin/python$v")
+  done
+fi
+find_python() {
+  local cand ver
+  for cand in "${PY_CANDIDATES[@]}"; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      ver="$("$cand" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null)"
+      case "$ver" in
+        3.10|3.11|3.12) PYTHON_BIN="$cand"; return 0 ;;
+      esac
+    fi
+  done
+  return 1
+}
+find_python
+if [ -z "$PYTHON_BIN" ] && [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+  echo "No Python 3.10-3.12 found -- installing Python 3.11 (and Tk, for the launcher) with Homebrew..."
+  brew install python@3.11 python-tk@3.11 && find_python
+fi
 if [ -z "$PYTHON_BIN" ]; then
   echo "[fatal] No Python 3.10-3.12 found on PATH. Install one (e.g. 'brew install python@3.11' on macOS) and re-run."
   exit 1
@@ -81,11 +148,35 @@ fi
 source .venv/bin/activate
 python -m ensurepip --upgrade >/dev/null 2>&1 || true
 echo "venv ready: $(python --version)"
+# gui/*.command runs gui/launcher.py, a Tk window, with this venv's Python. Homebrew's Python
+# ships without Tk: it comes as python-tk@<version>.
+if ! python -c "import tkinter" >/dev/null 2>&1; then
+  PY_VER="$(python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+  if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    echo "Installing Tk for Python $PY_VER (the launcher's window) with Homebrew..."
+    brew install "python-tk@$PY_VER" || true
+  fi
+  if ! python -c "import tkinter" >/dev/null 2>&1; then
+    if [ "$OS_NAME" = "Darwin" ]; then
+      SKIPPED+=("Tk for the launcher (gui/*.command): brew install python-tk@$PY_VER")
+    else
+      SKIPPED+=("Tk for the launcher (gui/launcher.py): e.g. sudo apt-get install python3-tk")
+    fi
+  fi
+fi
 echo
 
 echo "== [3/7] Installing Python dependencies =="
-echo "-- core + ocr + lang + dev extras --"
-pip install -e ".[ocr,lang,dev]" || { echo "[fatal] core dependency install failed"; exit 1; }
+echo "-- core + lang + dev extras --"
+pip install -e ".[lang,dev]" || { echo "[fatal] core dependency install failed"; exit 1; }
+if [ "${SKIP_HEAVY_OCR:-0}" != "1" ]; then
+  echo "-- ocr extra (PaddleOCR, Surya, Tesseract bindings) --"
+  pip install -e ".[ocr]" || SKIPPED+=("ocr extra: pip install -e .[ocr]")
+else
+  echo "-- skipping PaddleOCR/Surya (SKIP_HEAVY_OCR=1): Tesseract bindings only --"
+  pip install "pytesseract>=0.3.10" || SKIPPED+=("pytesseract")
+  SKIPPED+=("paddleocr/surya [skipped by request]")
+fi
 pip install -U "huggingface_hub[cli]" -q || true
 echo "-- legal extras (Legal tab: chromadb, sentence-transformers, reranker; bulk corpus tools) --"
 pip install -e ".[legal,legal-data]" || SKIPPED+=("legal extras: pip install -e .[legal,legal-data]")
@@ -99,6 +190,15 @@ if [ "${SKIP_MINERU:-0}" != "1" ]; then
   echo "      Set SKIP_MINERU=1 to skip this extra entirely (PDF still works"
   echo "      via the PyMuPDF fallback; DOCX/PPTX/XLSX/image ingestion needs it)."
   pip install -e ".[ingestion-mineru]" || SKIPPED+=("magic-pdf (MinerU) package")
+  # Conflicts pip's resolver left behind across the separate installs above (see the version caps
+  # in pyproject.toml). huggingface-hub (magic-pdf vs gradio) and PyYAML (paddlex's exact pin)
+  # are known and harmless.
+  UNEXPECTED="$(pip check 2>&1 | grep -v -e huggingface-hub -e PyYAML -e '^No broken requirements' || true)"
+  if [ -n "$UNEXPECTED" ]; then
+    echo "-- pip check found dependency conflicts --"
+    echo "$UNEXPECTED" | sed 's/^/   /'
+    SKIPPED+=("pip check found conflicts -- see above")
+  fi
 else
   echo "-- skipping ingestion-mineru extra (SKIP_MINERU=1) --"
   SKIPPED+=("magic-pdf (MinerU) package [skipped by request]")
@@ -178,12 +278,23 @@ else
       *) OLLAMA_TRANSLATE_MODEL="translategemma:12b" ;;
     esac
   fi
+  # The Ollama app (downloaded from ollama.com) keeps its command inside the bundle until it is
+  # opened once and links it: use that one rather than installing a second Ollama.
+  for app_cli in /Applications/Ollama.app/Contents/Resources/ollama "$HOME/Applications/Ollama.app/Contents/Resources/ollama"; do
+    if ! command -v ollama >/dev/null 2>&1 && [ -x "$app_cli" ]; then
+      app_dir="$(dirname "$app_cli")"
+      export PATH="$app_dir:$PATH"
+    fi
+  done
   if ! command -v ollama >/dev/null 2>&1; then
     if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
       brew install ollama || SKIPPED+=("ollama (brew)")
     elif [ "$OS_NAME" = "Linux" ]; then
       echo "Installing Ollama via its official install script..."
       curl -fsSL https://ollama.com/install.sh | sh || SKIPPED+=("ollama (install.sh)")
+    elif [ "$OS_NAME" = "Darwin" ]; then
+      echo "[skip] Ollama needs Homebrew here (see step 0), or the app from https://ollama.com/download"
+      SKIPPED+=("ollama: brew install ollama, or the app from https://ollama.com/download")
     else
       echo "[skip] Could not auto-install Ollama. Get it from https://ollama.com/download"
       SKIPPED+=("ollama (manual install)")
@@ -204,6 +315,8 @@ else
     # Flash attention + an 8-bit KV cache halve the context's memory, so the
     # Legal tab's 16k window costs a 12B model ~1.3GB instead of ~2.6GB.
     export OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0
+    # zsh is macOS's shell, and a new Mac has no ~/.zshrc: create it so the settings land somewhere.
+    [ "$OS_NAME" = "Darwin" ] && touch "$HOME/.zshrc"
     for setting in OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0; do
       for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
         if [ -f "$rc" ] && ! grep -q "^export ${setting%%=*}=" "$rc" 2>/dev/null; then
@@ -213,7 +326,24 @@ else
     done
     if [ "$OS_NAME" = "Darwin" ]; then
       # The Ollama menu-bar app doesn't read shell rc files; launchctl makes
-      # the settings visible to it (until the next reboot).
+      # the settings visible to it until the next reboot, and this LaunchAgent
+      # sets them again at every login.
+      mkdir -p "$HOME/Library/LaunchAgents"
+      cat > "$HOME/Library/LaunchAgents/local.ollama-env.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.ollama-env</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>launchctl setenv OLLAMA_MAX_LOADED_MODELS 1; launchctl setenv OLLAMA_FLASH_ATTENTION 1; launchctl setenv OLLAMA_KV_CACHE_TYPE q8_0</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+PLIST
       launchctl setenv OLLAMA_MAX_LOADED_MODELS 1 2>/dev/null || true
       launchctl setenv OLLAMA_FLASH_ATTENTION 1 2>/dev/null || true
       launchctl setenv OLLAMA_KV_CACHE_TYPE q8_0 2>/dev/null || true
@@ -256,6 +386,9 @@ else
   # config/config.yaml's vLLM defaults (general llm: + Legal orchestrator)
   # are overridden without editing it. docker-compose.
   # portable.yml sets the same vars itself, so it does not read this file.
+  # Paths an earlier run or the user put in .env.local (a pipeline or case-law index kept outside
+  # this repo): the file is rewritten below, so carry them over.
+  KEEP_ENV="$(grep -E '^(LPJ_RAG_DIR|DOCSLIDES_LEGAL_CASELAW_DIR)=' .env.local 2>/dev/null || true)"
   cat > .env.local <<EOF
 DOCSLIDES_LLM_BACKEND=ollama
 DOCSLIDES_LLM_BASE_URL=http://localhost:11434
@@ -275,6 +408,7 @@ DOCSLIDES_TRANSLATOR_MODEL=$OLLAMA_TRANSLATE_MODEL
 DOCSLIDES_TRANSLATOR_MAX_MODEL_LEN=8192
 DOCSLIDES_TRANSLATOR_REQUEST_TIMEOUT_S=$REQUEST_TIMEOUT_S
 EOF
+  [ -n "$KEEP_ENV" ] && printf '%s\n' "$KEEP_ENV" >> .env.local
   echo "wrote $REPO_ROOT/.env.local (backend=ollama, chat + legal model=$OLLAMA_MODEL, translation model=$OLLAMA_TRANSLATE_MODEL, chat context=$CHAT_CONTEXT_LENGTH, legal context=$LEGAL_CONTEXT_LENGTH)"
 fi
 echo
@@ -288,8 +422,34 @@ fi
 echo
 
 echo "== [7/7] Tesseract OCR language packs (OS-level, not pip) =="
+# The languages config.yaml's ocr.tesseract.lang_codes OCRs with, plus English.
+TESS_LANGS="$(python -c "from docslides.config import get_config; print(' '.join(sorted(set(get_config().ocr.tesseract.lang_codes.values()) | {'eng'})))" 2>/dev/null | tail -1)"
+[ -n "$TESS_LANGS" ] || TESS_LANGS="eng fra spa ita deu ara heb"
+missing_tess_langs() {
+  local have lang
+  have="$(tesseract --list-langs 2>/dev/null | tail -n +2)"
+  for lang in $TESS_LANGS; do
+    printf '%s\n' "$have" | grep -qx "$lang" || printf '%s ' "$lang"
+  done
+}
 if command -v tesseract >/dev/null 2>&1; then
   echo "tesseract already installed: $(tesseract --version 2>&1 | head -1)"
+  MISSING_LANGS="$(missing_tess_langs)"
+  if [ -n "$MISSING_LANGS" ] && [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    echo "Tesseract has no data for: $MISSING_LANGS-- installing tesseract-lang..."
+    brew install tesseract-lang || true
+    MISSING_LANGS="$(missing_tess_langs)"
+  fi
+  if [ -n "$MISSING_LANGS" ]; then
+    echo "[warn] Tesseract language data missing: $MISSING_LANGS"
+    if [ "$OS_NAME" = "Darwin" ]; then
+      SKIPPED+=("Tesseract language data missing: $MISSING_LANGS(brew install tesseract-lang)")
+    else
+      SKIPPED+=("Tesseract language data missing: $MISSING_LANGS(e.g. sudo apt-get install tesseract-ocr-<lang>)")
+    fi
+  else
+    echo "languages: $TESS_LANGS"
+  fi
 else
   if [ "$OS_NAME" = "Darwin" ]; then
     if command -v brew >/dev/null 2>&1; then
@@ -308,8 +468,10 @@ fi
 echo
 
 echo "== LibreOffice (needed by MinerU for DOCX/PPTX/XLSX -> PDF conversion) =="
-if command -v soffice >/dev/null 2>&1; then
-  echo "soffice already installed: $(soffice --version 2>&1 | head -1)"
+SOFFICE="$(command -v soffice 2>/dev/null)"
+[ -z "$SOFFICE" ] && [ -x /Applications/LibreOffice.app/Contents/MacOS/soffice ] && SOFFICE=/Applications/LibreOffice.app/Contents/MacOS/soffice
+if [ -n "$SOFFICE" ]; then
+  echo "soffice already installed: $SOFFICE"
 elif [ "${SKIP_MINERU:-0}" = "1" ]; then
   echo "[skip] MinerU extra was skipped (SKIP_MINERU=1) -- not needed."
 else
@@ -344,6 +506,11 @@ elif [ ! -d "$LPJ_DIR/lpj_rag" ]; then
   SKIPPED+=("Agentic RAG pipeline (not found at $LPJ_DIR)")
 else
   echo "pipeline: $LPJ_DIR"
+  # The launcher finds a pipeline kept outside this repo through LPJ_RAG_DIR in .env.local.
+  if [ -n "${LPJ_RAG_DIR:-}" ] && [ -f .env.local ] && ! grep -q '^LPJ_RAG_DIR=' .env.local; then
+    echo "LPJ_RAG_DIR=$LPJ_DIR" >> .env.local
+    echo "wrote LPJ_RAG_DIR=$LPJ_DIR to .env.local"
+  fi
   LPJ_PY="$LPJ_DIR/.venv/bin/python"
   # A venv copied from another machine still has bin/python, pointing at a base interpreter
   # that isn't here: rebuild it.
@@ -390,6 +557,26 @@ EOF
       SKIPPED+=("Agentic RAG models (bge-m3 / bge-reranker-v2-m3)")
     fi
   fi
+  # The index build OCRs with its own tessdata folder (config.yaml paths.tessdata, git-ignored):
+  # fill it from the system's Tesseract data, else from github.com/tesseract-ocr/tessdata.
+  LPJ_TESSDATA="$LPJ_DIR/tessdata"
+  mkdir -p "$LPJ_TESSDATA"
+  SYS_TESSDATA=""
+  for d in "${TESSDATA_PREFIX:-}" "$(command -v brew >/dev/null 2>&1 && brew --prefix)/share/tessdata" \
+           /usr/share/tesseract-ocr/*/tessdata /usr/share/tessdata /usr/local/share/tessdata; do
+    if [ -n "$d" ] && [ -f "$d/eng.traineddata" ]; then SYS_TESSDATA="$d"; break; fi
+  done
+  for lang in eng ara heb osd; do
+    [ -s "$LPJ_TESSDATA/$lang.traineddata" ] && continue
+    if [ -n "$SYS_TESSDATA" ] && [ -f "$SYS_TESSDATA/$lang.traineddata" ]; then
+      cp "$SYS_TESSDATA/$lang.traineddata" "$LPJ_TESSDATA/"
+    elif ! curl -fsSL -o "$LPJ_TESSDATA/$lang.traineddata" \
+        "https://github.com/tesseract-ocr/tessdata/raw/main/$lang.traineddata"; then
+      rm -f "$LPJ_TESSDATA/$lang.traineddata"
+      SKIPPED+=("Agentic RAG tessdata: $lang.traineddata into $LPJ_TESSDATA")
+    fi
+  done
+  echo "tessdata: $LPJ_TESSDATA ($(ls "$LPJ_TESSDATA" | tr '\n' ' '))"
   if [ ! -d "$(dirname "$LPJ_DIR")/work/lancedb" ]; then
     echo "[note] No index yet -- build it once: cd $LPJ_DIR && .venv/bin/python -m lpj_rag all"
   fi

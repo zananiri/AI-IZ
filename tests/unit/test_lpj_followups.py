@@ -44,3 +44,19 @@ def test_the_model_sees_the_last_turns_with_short_answers():
     messages = lpj.history_messages(history)
     assert [m["content"] for m in messages if m["role"] == "user"] == ["Q2", "Q3", "Q4"]
     assert all(len(m["content"]) <= lpj.HISTORY_ANSWER_CHARS + 4 for m in messages)
+
+
+def test_a_tool_missing_at_its_configured_path_is_found_on_path(tmp_path, monkeypatch):
+    from lpj_rag import config as lpj_config
+
+    present = tmp_path / "tesseract.exe"
+    present.write_text("")
+    cfg = {"paths": {"tesseract": str(present), "soffice": str(tmp_path / "missing.exe")}}
+    assert lpj_config.tool(cfg, "tesseract") == str(present)
+
+    monkeypatch.setattr(lpj_config.shutil, "which", lambda name: f"/opt/homebrew/bin/{name}")
+    assert lpj_config.tool(cfg, "soffice") == "/opt/homebrew/bin/soffice"
+
+    monkeypatch.setattr(lpj_config.shutil, "which", lambda name: None)
+    monkeypatch.setattr(lpj_config, "_TOOL_FALLBACKS", {})
+    assert lpj_config.tool(cfg, "soffice") == str(tmp_path / "missing.exe")

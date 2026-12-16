@@ -514,8 +514,8 @@ labelled as judgments the model may cite but not treat as the statute text itsel
 
 The **Agentic RAG** tab answers questions about the Latin Patriarchate's project archive (ACN
 applications, approvals, budgets, invoices, reports), citing file and page. The archive, its index
-and the retrieval code live in `RAG_LPJ\` inside this repo: `14. ACN pastoral projects\` (the
-archive, read-only), `pipeline\` (package `lpj_rag`, its own `.venv`; see `pipeline\README.md`) and
+and the retrieval code live in `RAG_LPJ\` inside this repo: the archive folders (read-only;
+`14. ACN pastoral projects\`, `13. Friends of the Holy Land (FHL)\`, any others you add), `pipeline\` (package `lpj_rag`, its own `.venv`; see `pipeline\README.md`) and
 `work\` (extraction cache, SQLite, LanceDB, reports). Only the pipeline code is tracked in git; the
 archive, `work\`, `tessdata\` and the venv are git-ignored, so copy them by hand to a new PC. Some
 archive paths are longer than 260 characters, so turn on Windows long paths once (Administrator
@@ -532,7 +532,12 @@ picked in the size selector, via Ollama) -- runs on this machine.
    Tesseract bindings, ...), downloads `BAAI/bge-m3` and `BAAI/bge-reranker-v2-m3` into the
    Hugging Face cache, and pulls the Ollama model from the pipeline's `config.yaml` (`llm.model`).
 
-1. **Build the index** (once, and again after adding files; only new files are processed):
+1. **Build the index** (once, and again after adding files; only new files are processed). Put
+   documents in any folder inside `RAG_LPJ\` -- e.g. a new `15. ...` folder beside
+   `14. ACN pastoral projects` -- except `pipeline\` and `work\`, which are never scanned. In the
+   **Agentic RAG** tab click **🛠️ Build / update index**: it shows each step (scanning, OCR,
+   project registry, chunking, keyword index, embeddings) with a progress bar, and questions wait
+   until it ends. Leaving the page doesn't stop it; click the button again to follow it. Or by hand:
 
    ```bash
    cd RAG_LPJ\pipeline

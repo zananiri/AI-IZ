@@ -1179,12 +1179,103 @@ def _lpj_status() -> str:
             health = client.get(f"{LPJ_RAG_URL}/health").json()
     except (httpx.HTTPError, ValueError):
         return f"⚠️ The Agentic RAG service is not running at {LPJ_RAG_URL}. {_LPJ_START_HINT}"
+    build = health.get("build") or {}
+    if build.get("running"):
+        return "🛠️ " + _lpj_build_line(build) + " -- click **Build / update index** to follow it."
     if not health.get("ok"):
         return f"⚠️ {health.get('error', 'The LPJ index is not ready.')}"
     vectors = "" if health.get("vectors") else " · ⚠️ keyword search only (vectors not built)"
     return (f"LPJ project files -- index built {health['built_at'][:16].replace('T', ' ')} UTC"
             f" · projects: {health['projects']:,} · documents: {health['documents']:,}"
             f" · chunks: {health['chunks']:,}{vectors}")
+
+
+_LPJ_BUILD_POLL_SECONDS = 2.0
+
+
+def _lpj_elapsed(started_at: str | None, finished_at: str | None = None) -> str:
+    if not started_at:
+        return ""
+    start = datetime.fromisoformat(started_at)
+    end = datetime.fromisoformat(finished_at) if finished_at else datetime.now(start.tzinfo)
+    minutes, seconds = divmod(max(0, int((end - start).total_seconds())), 60)
+    return f"{minutes} min {seconds:02d} s" if minutes else f"{seconds} s"
+
+
+def _lpj_build_line(b: dict) -> str:
+    """One line: the step and its count, e.g. "Building: step 2/6 Extracting text (OCR) -- 150 / 412 (36%)"."""
+    step = f"step {b['step']}/{b['steps']} " if b.get("steps") else ""
+    line = f"Building: {step}{b.get('step_name') or ''}"
+    if b.get("total"):
+        line += f" -- {b['done']:,} / {b['total']:,} ({100 * b['done'] // b['total']}%)"
+    elif b.get("done"):
+        line += f" -- {b['done']:,}"
+    return line
+
+
+def _lpj_build_markdown(b: dict) -> str:
+    """The build panel: every step with its state, a bar for the current one, and the last log lines."""
+    steps = b.get("step_names") or []        # the service's own list (lpj_rag/cli.py BUILD_STEPS)
+    current = b.get("step") or 0
+    lines = []
+    if b.get("running"):
+        lines.append(f"**🛠️ Building the index** · {_lpj_elapsed(b.get('started_at'))}")
+    elif b.get("ok"):
+        lines.append(f"**✅ Build finished** in {_lpj_elapsed(b.get('started_at'), b.get('finished_at'))}")
+    elif b.get("started_at"):
+        lines.append(f"**⚠️ Build failed** -- {b.get('error') or 'see work/reports/last_build.log'}")
+    else:
+        return "_No build has run since the service started._"
+    for n, name in enumerate(steps, 1):
+        if n < current or (n == current and not b.get("running") and b.get("ok")):
+            mark = "✅"
+        elif n == current and b.get("running"):
+            mark = "⏳"
+        elif n == current:
+            mark = "⚠️"
+        else:
+            mark = "▫️"
+        detail = ""
+        if n == current and b.get("running"):
+            if b.get("total"):
+                pct = 100 * b["done"] // b["total"]
+                bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+                detail = f"  \n`{bar}` {b['done']:,} / {b['total']:,} ({pct}%)"
+            elif b.get("done"):
+                detail = f" -- {b['done']:,} files"
+        lines.append(f"{mark} {n}. {name}{detail}")
+    if b.get("errors"):
+        lines.append(f"\n_{b['errors']} file(s) could not be read -- listed in work/reports/build_report.md._")
+    tail = [t for t in b.get("log_tail") or [] if t.strip()][-6:]
+    if tail:
+        lines.append("\n```text\n" + "\n".join(t[:160] for t in tail) + "\n```")
+    return "\n".join(lines)
+
+
+def lpj_build_index():
+    """Starts a build on the LPJ service (or follows the one already running) and streams its
+    progress into the build panel until it ends; then refreshes the status line. Leaving the page
+    doesn't stop the build: it runs in the service, and clicking again picks it up."""
+    import time
+
+    try:
+        with httpx.Client(timeout=10) as client:
+            resp = client.post(f"{LPJ_RAG_URL}/build")
+            if resp.status_code not in (202, 409):
+                resp.raise_for_status()
+            status = resp.json()
+            while True:
+                yield gr.update(value=_lpj_build_markdown(status), visible=True), gr.update()
+                if not status.get("running"):
+                    break
+                time.sleep(_LPJ_BUILD_POLL_SECONDS)
+                status = client.get(f"{LPJ_RAG_URL}/build").json()
+    except (httpx.HTTPError, ValueError) as exc:
+        msg = (f"⚠️ The Agentic RAG service is not running at {LPJ_RAG_URL}. {_LPJ_START_HINT}"
+               if isinstance(exc, httpx.ConnectError) else f"⚠️ Couldn't follow the build: {exc}")
+        yield gr.update(value=msg, visible=True), gr.update()
+        return
+    yield gr.update(), _lpj_status()
 
 
 _LPJ_NO_SOURCES = "<p><em>No sources yet.</em></p>"
@@ -1411,6 +1502,10 @@ def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
             lpj_stop_row = gr.Row(elem_classes=["chat-stop-row"])
         with gr.Column(scale=1):
             refresh = gr.Button("🔄 Check index", variant="secondary")
+            build_button = gr.Button("🛠️ Build / update index", variant="secondary")
+            gr.Markdown("_Scans every folder in RAG\\_LPJ (except pipeline and work) and adds new or "
+                        "changed files; unchanged files are not read again. Questions wait until it ends._")
+            build_panel = gr.Markdown(visible=False, elem_classes=["legal-sources"])
             save_docx_button = gr.Button("💾 Save chat as Word", variant="secondary")
             docx_file = gr.File(label="Word document", visible=False, interactive=False)
             pptx_button = gr.Button("📊 Make PowerPoint from chat", variant="secondary")
@@ -1427,6 +1522,7 @@ def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
         _add_stop_button("lpj", [send_event], chatbot, msg_box, llm_status)
     tab.select(fn=_lpj_status, outputs=status_line)
     refresh.click(fn=_lpj_status, outputs=status_line)
+    build_button.click(fn=lpj_build_index, outputs=[build_panel, status_line], concurrency_limit=None)
 
 
 def build_status_tab(tab: gr.Tab) -> None:

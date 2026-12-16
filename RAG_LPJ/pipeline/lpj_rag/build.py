@@ -36,9 +36,12 @@ def project_of(path: str, cfg: dict) -> tuple[str, str, list[str]]:
         if path.startswith(prefix):
             return prefix, title, []
     grouping = {g.lower() for g in cfg["projects"]["grouping_folders"]}
+    top_is_collection = cfg["projects"].get("top_level_is_collection", True)
     segs, above = _segments(path), []
     for i, s in enumerate(segs):
-        if YEAR_DIR.match(s) or s.strip().lower() in grouping:
+        # The source is RAG_LPJ, so the first segment is a collection ("14. ACN pastoral projects")
+        # that holds projects rather than being one.
+        if (i == 0 and top_is_collection) or YEAR_DIR.match(s) or s.strip().lower() in grouping:
             above.append(s)
             continue
         return "/".join(segs[: i + 1]), s, above

@@ -364,7 +364,9 @@ def run_chunk(cfg: dict) -> None:
                 "extraction_method": "derived"}
         emit(base, "project_card", card, project_header(p))
 
-    for d in docs.to_dict("records"):
+    for n, d in enumerate(docs.to_dict("records"), 1):
+        if n % 100 == 0 or n == len(docs):
+            log(f"  {n}/{len(docs)} documents")
         f = paths.extracted / f"{d['sha256']}.json"
         if not f.exists():
             continue

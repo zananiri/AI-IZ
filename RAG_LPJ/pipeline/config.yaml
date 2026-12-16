@@ -3,7 +3,10 @@
 # local Hugging Face cache, and the source folder is only ever read.
 
 paths:
-  source: "../14. ACN pastoral projects"   # read-only
+  # read-only. RAG_LPJ itself: every folder in it is scanned (put a new archive folder beside
+  # "14. ACN pastoral projects" and the next build picks it up) except the pipeline's own folders --
+  # pipeline/ (this folder) and work/ below -- which are always skipped, and inventory.skip_dirs.
+  source: ".."
   work: "../work"                          # all outputs (extraction cache, SQLite, LanceDB, reports)
   tessdata: "tessdata"                     # eng, ara, heb, osd traineddata
   tesseract: "C:/Program Files/Tesseract-OCR/tesseract.exe"
@@ -13,6 +16,7 @@ paths:
 inventory:
   skip_names: ["thumbs.db", "desktop.ini", ".ds_store"]
   skip_prefixes: ["~$"]                    # Office lock files
+  skip_dirs: [".git", ".venv", "__pycache__", "$RECYCLE.BIN", "System Volume Information"]   # by name, anywhere
   documents: [pdf, docx, doc, xlsx, xlsm, txt]
   images: [jpg, jpeg, png, tif, tiff]
   archives: [zip, rar]
@@ -33,6 +37,8 @@ extract:
 projects:
   # Folders that group projects rather than being one. The project is the first path segment
   # below the source that is not a grouping folder (a 4-digit year is always a grouping folder).
+  # The top-level folders of RAG_LPJ ("14. ACN pastoral projects", ...) are collections too.
+  top_level_is_collection: true
   grouping_folders:
     - Diocesan
     - External projects

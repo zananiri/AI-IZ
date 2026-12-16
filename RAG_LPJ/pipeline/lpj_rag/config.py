@@ -11,7 +11,8 @@ from pathlib import Path
 import yaml
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG = PACKAGE_DIR.parent / "config.yaml"
+PIPELINE_DIR = PACKAGE_DIR.parent          # code, config.yaml, .venv, tessdata: never scanned as source
+DEFAULT_CONFIG = PIPELINE_DIR / "config.yaml"
 
 # Nothing in this pipeline may reach the network: models come from the local Hugging Face cache.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")

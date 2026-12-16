@@ -7,29 +7,119 @@ with the index without importing this package or its dependencies.
   POST /ask     {"question": str, "history": [{"question": str, "answer": str}] | null, "model": str | null}
                 (history: the chat's earlier turns, oldest first, so follow-ups are understood)
                 -> newline-delimited JSON events: status, sources, delta, done, error
+  POST /build   -> starts `python -m lpj_rag all` (new and changed files only); 202 with the build
+                   status, or 409 with it when a build is already running
+  GET  /build   -> the build status: running, step n/steps and its name, progress done/total,
+                   started/finished times, ok, error, the last log lines (file paths, no content)
 
 Binds to 127.0.0.1 by default and refuses any other address unless serve.allow_remote is true.
-One question is answered at a time (the models are loaded once and shared).
+One question is answered at a time (the models are loaded once and shared). While a build runs,
+questions are refused: the build replaces the index files the answers read.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import mimetypes
 import os
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 import pandas as pd
 
-from .config import paths_for
+from .config import PIPELINE_DIR, paths_for
 from .util import log, long_path
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+_LOG_PREFIX = re.compile(r"^\[\s*[\d.]+s\]\s?")            # util.log's "[  12.3s] "
+_STEP = re.compile(r"^step (\d+)/(\d+): (.+)$")            # cli.all_
+_COUNT = re.compile(r"^\s+(\d+)/(\d+)\b")                  # "  150/412 done", "  32/128", "  100/900 documents"
+_SCANNED = re.compile(r"^\s+(\d+) files scanned$")         # extract.run_inventory
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class BuildRunner:
+    """Runs `python -m lpj_rag all` in a child process (this venv's python) and follows its log.
+    `release_index` is called first, under the answer lock, so this process lets go of the SQLite
+    file and the models before the build replaces the index; the lock is held until it is done."""
+
+    def __init__(self, cfg: dict, config_path: Path | None, answer_lock: threading.Lock, release_index):
+        self.cfg, self.config_path = cfg, config_path
+        self.answer_lock, self.release_index = answer_lock, release_index
+        self._start_lock = threading.Lock()
+        self.log: deque[str] = deque(maxlen=400)
+        self.state: dict = {"running": False, "ok": None}
+
+    def status(self, tail: int = 12) -> dict:
+        from .cli import BUILD_STEPS
+
+        return {**self.state, "step_names": BUILD_STEPS, "log_tail": list(self.log)[-tail:] if tail else []}
+
+    def start(self) -> bool:
+        """False when a build is already running."""
+        with self._start_lock:
+            if self.state["running"]:
+                return False
+            self.log.clear()
+            self.state = {"running": True, "ok": None, "error": None, "step": 0, "steps": None,
+                          "step_name": "Waiting for the current answer to finish", "done": None,
+                          "total": None, "errors": 0, "started_at": _now(), "finished_at": None}
+        threading.Thread(target=self._run, daemon=True).start()
+        return True
+
+    def _track(self, line: str) -> None:
+        self.log.append(line)
+        msg = _LOG_PREFIX.sub("", line)
+        if m := _STEP.match(msg):
+            self.state.update(step=int(m[1]), steps=int(m[2]), step_name=m[3], done=None, total=None)
+        elif m := _COUNT.match(msg):
+            self.state.update(done=int(m[1]), total=int(m[2]))
+        elif m := _SCANNED.match(msg):
+            self.state.update(done=int(m[1]), total=None)
+        elif msg.startswith("  error "):
+            self.state["errors"] += 1
+
+    def _run(self) -> None:
+        log_file = paths_for(self.cfg).reports / "last_build.log"
+        cmd = [sys.executable, "-m", "lpj_rag", "all"]
+        if self.config_path:
+            cmd += ["--config", str(Path(self.config_path).resolve())]
+        try:
+            with self.answer_lock:
+                self.release_index()
+                self.state["step_name"] = "Starting"
+                env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+                with subprocess.Popen(cmd, cwd=PIPELINE_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, encoding="utf-8", errors="replace", env=env) as proc, \
+                        open(log_file, "w", encoding="utf-8") as lf:
+                    for line in proc.stdout:
+                        lf.write(line)
+                        lf.flush()
+                        self._track(line.rstrip("\r\n"))
+                    code = proc.wait()
+                self.release_index()     # anything read during the build (/file) is stale now
+            ok = code == 0
+            self.state.update(ok=ok, error=None if ok else
+                              f"the build stopped (exit code {code}) -- see work/reports/last_build.log")
+        except Exception as e:  # noqa: BLE001 -- reported to the tab, never kills the service
+            self.state.update(ok=False, error=f"{type(e).__name__}: {e}"[:300])
+        finally:
+            self.state.update(running=False, finished_at=_now())
+            log(f"build: {'finished' if self.state['ok'] else 'failed'}")
 
 
 def _health(cfg: dict) -> dict:
@@ -59,7 +149,8 @@ def _current_path(cfg: dict, display: str, sha: dict) -> str | None:
     return str(paths.unpacked / archive_sha[:16] / inner) if archive_sha else None
 
 
-def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> None:
+def run_serve(cfg: dict, host: str | None = None, port: int | None = None,
+              config_path: Path | None = None) -> None:
     from .answer import answer_events
     from .search import Searcher
 
@@ -82,6 +173,19 @@ def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> No
             state["s"].con.row_factory = sqlite3.Row
         return state["s"]
 
+    def release_index() -> None:
+        """Drop the searcher (its SQLite handle, LanceDB table and models) and the file map, so a
+        build can replace the index files; the next question loads everything afresh."""
+        s = state.pop("s", None)
+        if s is not None:
+            s.con.close()
+            del s
+        state.pop("files", None)
+        state.pop("sha", None)
+        gc.collect()
+
+    builder = BuildRunner(cfg, config_path, lock, release_index)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):          # no request lines (they could carry questions)
             pass
@@ -97,7 +201,12 @@ def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> No
         def do_GET(self):
             url = urlparse(self.path)
             if url.path.rstrip("/") == "/health":
-                self._json(200, _health(cfg))
+                # During a build the SQLite file is being replaced: report the build, not the index.
+                health = {"ok": False, "error": "the index is being rebuilt"} if builder.state["running"] \
+                    else _health(cfg)
+                self._json(200, {**health, "build": builder.status(tail=0)})
+            elif url.path.rstrip("/") == "/build":
+                self._json(200, builder.status())
             elif url.path.rstrip("/") == "/file":
                 self._file((parse_qs(url.query).get("path") or [""])[0])
             else:
@@ -139,6 +248,10 @@ def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> No
                     pass
 
         def do_POST(self):
+            if self.path.rstrip("/") == "/build":
+                started = builder.start()
+                self._json(202 if started else 409, builder.status())
+                return
             if self.path.rstrip("/") != "/ask":
                 self._json(404, {"error": "not found"})
                 return
@@ -159,6 +272,10 @@ def run_serve(cfg: dict, host: str | None = None, port: int | None = None) -> No
                 self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
                 self.wfile.flush()
 
+            if builder.state["running"]:
+                send({"event": "error", "message": "The index is being rebuilt -- ask again when the build "
+                      "has finished (progress: Build / update index)."})
+                return
             if not lock.acquire(blocking=False):
                 send({"event": "status", "message": "Waiting for another question to finish"})
                 lock.acquire()

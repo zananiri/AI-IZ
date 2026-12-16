@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .config import paths_for, tool
+from .config import PIPELINE_DIR, paths_for, tool
 from .util import clean_text, log, long_path, rel_posix, sha256_file
 
 
@@ -51,14 +51,24 @@ def _unpack(archive: Path, dest: Path, cfg: dict) -> None:
         log(f"could not unpack {archive.name}: {e}")
 
 
-def _walk(root: Path):
+def _norm(p: Path | str) -> str:
+    import os
+
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _walk(root: Path, skip_dirs: frozenset[str] = frozenset(), skip_names: frozenset[str] = frozenset()):
+    """Every file below root. Folders whose full path is in skip_dirs (normalised with _norm) or whose
+    name is in skip_names (lower case) are not entered."""
     # os.walk via the long-path form so deep folders are not silently skipped
     import os
 
     base = long_path(root)
-    for dp, _dn, fn in os.walk(base):
+    for dp, dn, fn in os.walk(base):
+        here = Path(dp.replace("\\\\?\\", "", 1))
+        dn[:] = [d for d in dn if d.lower() not in skip_names and _norm(here / d) not in skip_dirs]
         for f in fn:
-            yield Path(dp.replace("\\\\?\\", "", 1)) / f
+            yield here / f
 
 
 def run_inventory(cfg: dict) -> pd.DataFrame:
@@ -70,6 +80,8 @@ def run_inventory(cfg: dict) -> pd.DataFrame:
         ext = real.suffix.lower().lstrip(".")
         kind = _kind(ext, real.name, icfg)
         st = Path(long_path(real)).stat()
+        if len(rows) % 250 == 249:
+            log(f"  {len(rows) + 1} files scanned")
         rows.append({
             "path": display, "real_path": str(real), "name": real.name, "ext": ext, "kind": kind,
             "bytes": st.st_size, "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
@@ -82,7 +94,12 @@ def run_inventory(cfg: dict) -> pd.DataFrame:
             for inner in _walk(dest):
                 add(inner, f"{display}!/{rel_posix(inner, dest)}", display)
 
-    for f in sorted(_walk(paths.source)):
+    # The pipeline's own folders are never documents, whatever the config says: its code, venv and
+    # tessdata, and work/ (extraction cache, unpacked archives, index). The source is usually RAG_LPJ
+    # itself, which holds both of them beside the archive folders.
+    system_dirs = frozenset({_norm(PIPELINE_DIR), _norm(paths.work)})
+    skip_names = frozenset(n.lower() for n in icfg.get("skip_dirs") or [])
+    for f in sorted(_walk(paths.source, system_dirs, skip_names)):
         add(f, rel_posix(f, paths.source), None)
 
     df = pd.DataFrame(rows)

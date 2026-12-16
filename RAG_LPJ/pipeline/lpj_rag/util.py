@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 _T0 = time.time()
@@ -23,6 +24,29 @@ def long_path(p: Path | str) -> str:
     if os.name == "nt" and not s.startswith("\\\\?\\"):
         return "\\\\?\\" + s
     return s
+
+
+@contextmanager
+def exclusive_lock(path: Path):
+    """Hold an OS lock on `path` for the duration, or raise BlockingIOError if another process holds
+    it. The OS drops the lock when the holder exits, even if it is killed, so nothing goes stale."""
+    f = open(path, "a+b")  # noqa: SIM115 -- closed in the finally below
+    f.seek(0)                # every process locks the same byte: the first one
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                raise BlockingIOError(str(e)) from e
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        f.close()
 
 
 def sha256_file(p: Path) -> str:

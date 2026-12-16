@@ -92,10 +92,10 @@ def ask(question: str, config: ConfigOpt = None,
 def serve(config: ConfigOpt = None,
           host: Annotated[Optional[str], typer.Option("--host", help="default: serve.host (127.0.0.1)")] = None,
           port: Annotated[Optional[int], typer.Option("--port", help="default: serve.port (8765)")] = None):
-    """Local chat service for the Codex Sentinel "LPJ RAG" tab (GET /health, POST /ask)."""
+    """Local chat service for the Codex Sentinel "LPJ RAG" tab (GET /health, POST /ask, /build)."""
     from .serve import run_serve
 
-    run_serve(load_config(config), host, port)
+    run_serve(load_config(config), host, port, config_path=config)
 
 
 @app.command()
@@ -106,17 +106,34 @@ def sql(query: str, config: ConfigOpt = None):
     typer.echo(run_sql(load_config(config), query))
 
 
+# The steps of `all`, in order. Each is logged as "step N/6: <name>"; serve.py follows a build by
+# these lines and by the "  n/total" progress lines the steps print.
+BUILD_STEPS = ["Scanning folders", "Extracting text (OCR)", "Project registry", "Chunking",
+               "Keyword index", "Embeddings"]
+
+
 @app.command("all")
 def all_(config: ConfigOpt = None, no_vectors: Annotated[bool, typer.Option("--no-vectors")] = False):
-    """inventory -> extract -> build -> chunk -> index."""
+    """inventory -> extract -> build -> chunk -> index. Only new or changed files are extracted
+    and only new chunks embedded; one build at a time (work/build.lock)."""
     from .build import run_build
     from .chunk import run_chunk
+    from .config import paths_for
     from .extract import run_extract, run_inventory
-    from .index import run_index
+    from .index import build_sqlite, build_vectors
+    from .util import exclusive_lock, log
 
     cfg = load_config(config)
-    run_inventory(cfg)
-    run_extract(cfg)
-    run_build(cfg)
-    run_chunk(cfg)
-    run_index(cfg, vectors=not no_vectors)
+    steps = [lambda: run_inventory(cfg), lambda: run_extract(cfg), lambda: run_build(cfg),
+             lambda: run_chunk(cfg), lambda: build_sqlite(cfg)]
+    if not no_vectors:
+        steps.append(lambda: build_vectors(cfg))
+    try:
+        with exclusive_lock(paths_for(cfg).work / "build.lock"):
+            for n, step in enumerate(steps, 1):
+                log(f"step {n}/{len(steps)}: {BUILD_STEPS[n - 1]}")
+                step()
+            log("build finished")
+    except BlockingIOError:
+        log("another build is already running (work/build.lock); wait for it to finish")
+        raise typer.Exit(2) from None

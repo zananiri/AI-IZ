@@ -1479,10 +1479,6 @@ async def make_rag_chat_pptx(history: list, size: str | None = None):
 
 
 def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
-    gr.Markdown(
-        "_Ask about the LPJ project files: approvals, budgets, invoices, reports -- by project, ACN number "
-        "(YY/NNNNN) or GA number (GA NNN YY). Answers cite the file and page; everything runs on this machine._"
-    )
     with gr.Row():
         with gr.Column(scale=3):
             status_line = gr.Markdown("_Checking the LPJ index..._", elem_classes=["legal-sources"])

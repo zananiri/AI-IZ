@@ -398,9 +398,9 @@ def _chat_attachment(files: list, history: list, request: gr.Request | None, tab
 
 def _is_ui_note(part: str) -> bool:
     """A paragraph the chat adds to an answer rather than the model's own words: a progress
-    placeholder ("_Working..._"), a stop note, an error line."""
+    placeholder ("_Working..._"), a stop note, an error line, a "PowerPoint ready" note."""
     part = part.strip()
-    return part.startswith(("⚠️", "_⏹")) or (part.startswith("_") and part.endswith("..._"))
+    return part.startswith(("⚠️", "_⏹", "📊")) or (part.startswith("_") and part.endswith("..._"))
 
 
 def _chat_history(history: list) -> list[dict]:
@@ -1335,6 +1335,11 @@ def send_lpj_message(text: str, history: list, size: str | None = None, request:
     if not text:
         yield history, gr.update(), gr.update(), gr.update()
         return
+    deck = _deck_request(text)
+    if deck == "chat":       # "make a PowerPoint of this": nothing to look up; lpj_deck_from_chat makes it
+        history = history + [{"role": "user", "content": text}, {"role": "assistant", "content": _DECK_PENDING_CHAT}]
+        yield history, "", gr.update(), "📊 Making the PowerPoint..."
+        return
     choice = get_config().model_sizes.get(size or "") if _sizes_selectable() else None
     earlier = _lpj_history(history)
     history = history + [{"role": "user", "content": text}, {"role": "assistant", "content": ""}]
@@ -1373,15 +1378,22 @@ def send_lpj_message(text: str, history: list, size: str | None = None, request:
         yield history, gr.update(), sources_md, "⚠️ Service not running"
         return
     if answer:
-        history[-1] = {"role": "assistant", "content": _link_lpj_citations(answer, sources)}
+        linked = _link_lpj_citations(answer, sources)
+        if deck:             # lpj_deck_from_chat, chained after this handler, turns it into a deck
+            history[-1] = {"role": "assistant", "content": f"{linked}\n\n{_DECK_PENDING_TURN}"}
+            yield history, gr.update(), sources_md, "📊 Making the PowerPoint..."
+            return
+        history[-1] = {"role": "assistant", "content": linked}
     yield history, gr.update(), sources_md, "_Idle_"
 
 
 def _chat_turns(history: list) -> list[tuple[str, str]]:
-    """(role, text) for each non-empty message, with citation links ([[S3]](/api/...)) back to [S3]."""
+    """(role, text) for each non-empty message, with citation links ([[S3]](/api/...)) back to [S3]
+    and the chat's own notes (errors, stop and "PowerPoint ready" notes) left out."""
     turns = []
     for m in history or []:
-        text = re.sub(r"\[\[(S\d+)\]\]\([^)]*\)", r"[\1]", _message_text(m.get("content"))).strip()
+        text = re.sub(r"\[\[(S\d+)\]\]\([^)]*\)", r"[\1]", _message_text(m.get("content")))
+        text = "\n\n".join(part for part in text.split("\n\n") if part.strip() and not _is_ui_note(part)).strip()
         if text and m.get("role") in ("user", "assistant"):
             turns.append((m["role"], text))
     return turns
@@ -1430,10 +1442,18 @@ def _fallback_deck(turns: list[tuple[str, str]]):
 
 
 async def make_rag_chat_pptx(history: list, size: str | None = None):
-    """A PowerPoint deck built from the Agentic RAG conversation: the model (the size picked in the
-    selector) turns the questions and answers into a titled deck in the chat's language; if it
-    can't, each answer becomes a slide of its own. Built with the app's slide template and RTL
-    handling (slides/pptx_builder.py)."""
+    """The "Make PowerPoint from chat" button: a deck of the whole Agentic RAG conversation."""
+    turns = _chat_turns(history)
+    if not any(role == "assistant" for role, _ in turns):
+        raise gr.Error("There is no answer to turn into slides yet.")
+    return gr.update(value=str(await _rag_chat_deck(turns, size)), visible=True)
+
+
+async def _rag_chat_deck(turns: list[tuple[str, str]], size: str | None) -> Path:
+    """A PowerPoint deck built from Agentic RAG questions and answers: the model (the size picked in
+    the selector) turns them into a titled deck in the chat's language; if it can't, each answer
+    becomes a slide of its own. Built with the app's slide template and RTL handling
+    (slides/pptx_builder.py)."""
     from pydantic import BaseModel
 
     from docslides.llm.client import ChatMessage, LLMCallSite, get_client, model_size
@@ -1444,9 +1464,6 @@ async def make_rag_chat_pptx(history: list, size: str | None = None):
         title: str
         slides: list[SlideContent]
 
-    turns = _chat_turns(history)
-    if not any(role == "assistant" for role, _ in turns):
-        raise gr.Error("There is no answer to turn into slides yet.")
     transcript = "\n\n".join(f"{'QUESTION' if r == 'user' else 'ANSWER'}:\n{t}" for r, t in turns)
     lang = detect_language(" ".join(t for r, t in turns if r == "assistant")[:1000]) or "en"
     system = (
@@ -1475,7 +1492,62 @@ async def make_rag_chat_pptx(history: list, size: str | None = None):
     path = Path(tempfile.mkdtemp()) / f"agentic_rag_{datetime.now():%Y%m%d_%H%M%S}.pptx"
     # Right-to-left is decided per slide, from its own text (a chat can mix English and Arabic).
     build_pptx([(s, detect_language(" ".join([s.title, *s.bullets])[:500]) or lang) for s in [cover, *slides]], path)
-    return gr.update(value=str(path), visible=True)
+    return path
+
+
+# A PowerPoint asked for in the Agentic RAG chat ("make a PowerPoint about the donors", "turn this
+# chat into slides", "اعمل عرض تقديمي عن المانحين"). The service can only write text, so the chat
+# answers the question first, then a second step (lpj_deck_from_chat, chained after the send)
+# builds the deck with the same code as the "Make PowerPoint from chat" button.
+_DECK_REQUEST = re.compile(
+    r"\bpower ?points?\b|\bpptx\b|باوربوينت|بوربوينت|"
+    r"\b(make|create|generate|build|prepare|produce|turn|convert|put|export|give me|send me|need|want)\b"
+    r".{0,60}?\b(slides?|slide ?decks?|decks?|presentations?)\b|"
+    r"(اعمل|أعمل|اصنع|أنشئ|انشئ|حضّر|حضر|جهّز|جهز|حوّل|حول|اعطني|أعطني|أريد|اريد|بدي)"
+    r".{0,60}?(عرض تقديمي|شرائح|عرض)", re.I | re.S)
+# Words of a deck request that name no topic: "make a PowerPoint of this chat" is about the chat so far.
+_DECK_FILLER = set("""a an the of from for on about with me us please can could you would will i we our my
+your into in to and out it this these that those above previous earlier conversation chat answer answers
+discussion everything all make create generate build prepare produce turn convert put export give send
+need want power point powerpoint powerpoints pptx ppt slide slides deck decks presentation presentations
+file short nice new one some عن من على في لي لنا هذا هذه ذلك أعلاه اعلاه المحادثة السابق السابقة الإجابة
+الاجابة الإجابات كل اعمل أعمل اصنع أنشئ انشئ حضّر حضر جهّز جهز حوّل حول اعطني أعطني أريد اريد بدي عرض
+تقديمي شرائح باوربوينت بوربوينت ملف""".split())
+_DECK_PENDING_TURN = "_📊 Making a PowerPoint from this answer..._"
+_DECK_PENDING_CHAT = "_📊 Making a PowerPoint from this conversation..._"
+
+
+def _deck_request(text: str) -> str | None:
+    """None when `text` asks for no PowerPoint; "turn" when it asks for one on a topic (answer it,
+    then make the deck from that answer); "chat" when it names no topic (make it from the chat)."""
+    if not _DECK_REQUEST.search(text):
+        return None
+    words = re.findall(r"[^\W_]+(?:[/.\-][^\W_]+)*", text.lower())
+    return "turn" if any(w not in _DECK_FILLER for w in words) else "chat"
+
+
+async def lpj_deck_from_chat(history: list, size: str | None = None):
+    """Chained after send_lpj_message: when its reply ends with a "Making a PowerPoint" note,
+    builds the deck (from that answer, or from the whole chat), offers it in the PowerPoint box and
+    says so in the chat. Outputs: chatbot, PowerPoint file."""
+    last = _message_text(history[-1].get("content")) if history else ""
+    whole_chat = last.endswith(_DECK_PENDING_CHAT)
+    if not (whole_chat or last.endswith(_DECK_PENDING_TURN)):
+        return gr.update(), gr.update()
+    turns = _chat_turns(history[:-2] if whole_chat else history[-2:])
+    if not any(role == "assistant" for role, _ in turns):
+        note = "⚠️ There is no answer to turn into slides yet: ask a question first."
+        path = None
+    else:
+        try:
+            path = await _rag_chat_deck(turns, size)
+            note = (f"📊 Your PowerPoint is ready ({'this conversation' if whole_chat else 'this answer'}): "
+                    f"**{path.name}** -- download it from **PowerPoint deck** on the right.")
+        except Exception as exc:
+            path, note = None, f"⚠️ The PowerPoint could not be made ({type(exc).__name__}: {exc})."
+    pending = _DECK_PENDING_CHAT if whole_chat else _DECK_PENDING_TURN
+    history = [*history[:-1], {"role": "assistant", "content": last[: -len(pending)] + note}]
+    return history, (gr.update(value=str(path), visible=True) if path else gr.update())
 
 
 def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
@@ -1488,7 +1560,8 @@ def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
             msg_box = gr.Textbox(
                 label="Question",
                 placeholder="e.g. How much did ACN approve for project 23/00123? · "
-                "Which projects in Jordan are still awaiting a final report? · كم بلغت ميزانية المخيمات الصيفية؟",
+                "Which projects in Jordan are still awaiting a final report? · كم بلغت ميزانية المخيمات الصيفية؟ · "
+                "Make a PowerPoint about the donors",
                 lines=2,
                 max_lines=12,
                 submit_btn=True,
@@ -1514,8 +1587,11 @@ def build_lpj_tab(tab: gr.Tab, model_size_selector: gr.Radio) -> None:
     outputs = [chatbot, msg_box, sources_panel, llm_status]
     send_event = msg_box.submit(fn=_glow_while_running(send_lpj_message, outputs, msg_box),
                                 inputs=[msg_box, chatbot, model_size_selector], outputs=outputs)
+    # a PowerPoint asked for in the chat is made once the answer is in (lpj_deck_from_chat)
+    deck_event = send_event.success(fn=lpj_deck_from_chat, inputs=[chatbot, model_size_selector],
+                                    outputs=[chatbot, pptx_file]).then(fn=lambda: "_Idle_", outputs=llm_status)
     with lpj_stop_row:
-        _add_stop_button("lpj", [send_event], chatbot, msg_box, llm_status)
+        _add_stop_button("lpj", [send_event, deck_event], chatbot, msg_box, llm_status)
     tab.select(fn=_lpj_status, outputs=status_line)
     refresh.click(fn=_lpj_status, outputs=status_line)
     build_button.click(fn=lpj_build_index, outputs=[build_panel, status_line], concurrency_limit=None)

@@ -48,6 +48,9 @@ Rules:
   For "list all" / "which" / "how many" questions, use the [DONORS] and [FACTS] blocks, which cover every
   project in the registry, and say so if one was cut for space. Name every donor in [DONORS]; funders
   only "named in project documents" are not confirmed donors: list them separately, as named.
+- If the question asks for a PowerPoint, slides or a presentation, write its content: a short section per
+  slide (a heading, then bullets with the facts and their source tags). The app turns your answer into the
+  PowerPoint file, so never say that you cannot create files or presentations.
 - Answer in the language of the question. Be concise: a direct answer first, then the supporting details."""
 
 

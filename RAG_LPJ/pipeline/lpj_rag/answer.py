@@ -4,6 +4,10 @@ The context is grouped by project: each project's card first, then its retrieved
 tagged [S1], [S2] ... with file and page so the model can cite them. Questions about amounts,
 totals or counts also get a table of the registry figures (the "facts" block), so numbers come
 from parsed budgets and letters rather than from the model's arithmetic over fragments.
+
+Questions that ask for a whole list ("list all projects", "which donors ...") cannot be answered
+from the top excerpts, which hold only a few projects: they get the complete registry instead, and
+questions about donors get every donor with its projects (the "donors" block).
 """
 
 from __future__ import annotations
@@ -19,9 +23,17 @@ from .search import Searcher
 
 NUMERIC = re.compile(r"how much|how many|total|sum|amount|budget|cost|spent|grant|funded|funding|eur\b|€|jod|nis|"
                      r"\bils\b|price|paid|requested|approved|كم|مجموع|مبلغ", re.I)
+DONOR = re.compile(r"donor|funder|sponsor|benefactor|financ(ed|ier|iers|ing)\b|funded by|who (funded|paid|supported|supports)|"
+                   r"مانح|ممول|متبرع|داعم", re.I)
+# A request for a whole list of projects, donors or grants (not "all the invoices of project X").
+LISTING = re.compile(r"\blist\b|\ball\b|\bevery\b|\beach\b|how many|which|enumerate|\bكل\b|جميع|قائمة|\bأي\b", re.I)
+LISTED = re.compile(r"project|grant|donor|funder|sponsor|مشروع|مشاريع|منح|مانح|ممول", re.I)
+LIST_COLUMNS = ["title", "donor", "funders_mentioned", "funding_year", "country", "category", "stage"]
+FACTS_SHARE = 0.6           # at most this share of search.max_context_chars goes to the registry table
 
 SYSTEM = """You are the research assistant of the Projects' Development Office of the Latin Patriarchate of
-Jerusalem (LPJ). You answer questions about the office's projects funded by Aid to the Church in Need (ACN).
+Jerusalem (LPJ). You answer questions about the office's projects, funded by several donors (Aid to the Church in Need
+(ACN), Friends of the Holy Land (FHL) and others).
 
 Rules:
 - Use ONLY the sources below. If they do not contain the answer, say so and name what is missing.
@@ -32,6 +44,10 @@ Rules:
 - Some sources are OCR of scanned or Arabic documents and may contain recognition errors: treat odd
   numbers or names with caution and say so.
 - Prefer the latest version of a document over ones marked "version: old".
+- The excerpts [S..] are only the few passages that matched best: never treat them as a complete list.
+  For "list all" / "which" / "how many" questions, use the [DONORS] and [FACTS] blocks, which cover every
+  project in the registry, and say so if one was cut for space. Name every donor in [DONORS]; funders
+  only "named in project documents" are not confirmed donors: list them separately, as named.
 - Answer in the language of the question. Be concise: a direct answer first, then the supporting details."""
 
 
@@ -41,12 +57,25 @@ def build_context(s: Searcher, question: str, max_chars: int) -> tuple[str, list
     cards = s.project_cards(keys)
     parts, sources, used = [], [], 0
 
-    if NUMERIC.search(question):
-        df = s.projects_frame(res.filters, res.filters.get("project_keys") or (keys if not (
-            res.filters.get("countries") or res.filters.get("years")) else None))
+    listing = bool(LISTING.search(question) and LISTED.search(question))
+    numeric = bool(NUMERIC.search(question))
+    if DONOR.search(question):
+        donors = s.donor_summary(res.filters)
+        parts.append(donors)
+        used += len(donors)
+    if listing or numeric:
+        pk, f = res.filters.get("project_keys"), res.filters
+        # A list question covers the whole registry (or the countries/years it names); a numeric one
+        # the projects retrieval found, unless it names countries or years.
+        scope = pk or (None if listing or f.get("countries") or f.get("years") else keys)
+        df = s.projects_frame(f, scope)
+        if listing and not numeric:
+            # compact, so all ~80 projects fit: "ACN" for "ACN (Aid to the Church in Need)", long titles cut
+            df = df[LIST_COLUMNS].assign(title=df["title"].str.slice(0, 70),
+                                         donor=df["donor"].fillna("unknown").str.split(" ").str[0])
+        df["funding_year"] = df["funding_year"].astype("Int64")
         if len(df):
-            facts = "[FACTS] Project registry (parsed from budgets and ACN letters; blank = not found):\n" + \
-                    df.head(40).to_csv(index=False)
+            facts = registry_block(df, int(max_chars * FACTS_SHARE) - used)
             parts.append(facts)
             used += len(facts)
 
@@ -71,6 +100,19 @@ def build_context(s: Searcher, question: str, max_chars: int) -> tuple[str, list
             sources.append({"tag": f"S{n}", "path": h["source_path"], "page": h["page_start"],
                             "doc_type": h["doc_type"], "score": round(h["score"], 3)})
     return "\n\n---\n\n".join(parts), sources
+
+
+def registry_block(df, budget: int) -> str:
+    """The registry table as CSV, as many whole rows as fit in `budget` characters; a cut is said."""
+    head = "[FACTS] Project registry (parsed from budgets and donor letters; blank = not found)"
+    for n in range(len(df), 0, -1):
+        csv = df.head(n).to_csv(index=False)
+        note = (f", all {len(df)} projects:" if n == len(df) else
+                f", first {n} of {len(df)} projects (the rest were cut for space; a narrower question, "
+                f"e.g. by country or year, gets them):")
+        if len(head) + len(note) + len(csv) + 1 <= budget or n == 1:
+            return head + note + "\n" + csv
+    return head + ": (no projects)"
 
 
 def _check_local(url: str) -> None:

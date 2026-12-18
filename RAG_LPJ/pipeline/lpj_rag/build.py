@@ -78,6 +78,39 @@ def _keyword_hits(text: str, table: dict[str, list[str]]) -> Counter:
     return hits
 
 
+def donor_of(folders: list[str], dcfg: dict) -> str | None:
+    """The donor named by the project's top-level collection folder ("13. Friends of the Holy Land (FHL)")."""
+    for folder in folders:
+        top = folder.split("/", 1)[0].lower()
+        for pattern, donor in (dcfg.get("by_collection") or {}).items():
+            if re.search(pattern, top):
+                return donor
+    return None
+
+
+def funders_mentioned(text: str, dcfg: dict, exclude: str | None = None) -> list[str]:
+    """Funders from donors.mentioned named in the text, most often first. Whole words only, so
+    "missio" does not match "mission"."""
+    low = text.lower()
+    hits = Counter()
+    for funder, words in (dcfg.get("mentioned") or {}).items():
+        if funder == exclude:
+            continue
+        n = sum(len(re.findall(r"(?<![a-z])" + re.escape(w.lower()) + r"(?![a-z])", low)) for w in words)
+        if n:
+            hits[funder] = n
+    return [f for f, _ in hits.most_common()]
+
+
+def _project_full_text(paths, g: pd.DataFrame) -> str:
+    out = []
+    for sha in g["sha256"].dropna().unique():
+        f = paths.extracted / f"{sha}.json"
+        if f.exists():
+            out.append(" ".join(p["text"] for p in json.loads(f.read_text(encoding="utf-8"))["pages"]))
+    return " ".join(out)
+
+
 # ---------------------------------------------------------------- document metadata
 
 def classify_doc_type(name: str, folder: str, text: str, rules: list) -> str:
@@ -293,6 +326,9 @@ def run_build(cfg: dict) -> None:
         country_hits = _keyword_hits(" ".join(p["folders"]) * 5 + " " + texts, pcfg["countries"])
         country = country_path[0] if country_path else (country_hits.most_common(1)[0][0] if country_hits else None)
         entities = [e for e, _ in _keyword_hits(evidence + " " + texts, pcfg["entities"]).most_common(3)]
+        dcfg = pcfg.get("donors") or {}
+        donor = donor_of(p["folders"], dcfg)
+        mentioned = funders_mentioned(_project_full_text(paths, g), dcfg, exclude=donor)
         category = None
         for source in (title, evidence, texts):
             hits = _keyword_hits(source, pcfg["categories"])
@@ -319,7 +355,8 @@ def run_build(cfg: dict) -> None:
             "folders": p["folders"], "acn_ref": acn[0] if acn and p["acn"][acn[0]] >= 2 else None,
             "acn_refs_all": acn[:8], "ga_ref": ga[0] if ga else None, "ga_refs_all": ga[:8],
             "package_item": next((_package_item(n) for n in p["names"] if _package_item(n)), None),
-            "country": country, "entities": entities, "category": category, "funding_year": year,
+            "country": country, "entities": entities, "donor": donor, "funders_mentioned": mentioned,
+            "category": category, "funding_year": year,
             "stage": _project_stage(types),
             "budget_total_local": tot_local, "budget_currency": next(
                 (b["currency"] for b in totals if b["currency"]), None),
@@ -379,13 +416,15 @@ def _report(paths, ddf: pd.DataFrame, pdf: pd.DataFrame, bdf: pd.DataFrame) -> N
     lines += ["", f"## Low OCR confidence (< 60): {len(low)} documents", ""]
     lines += [f"- {r.ocr_conf} {r.source_path}" for r in low.sort_values("ocr_conf").head(40).itertuples()]
     lines += ["", "## Languages", ""] + [f"- {k}: {v}" for k, v in ddf["language"].value_counts().items()]
-    lines += ["", "## Projects", "", "| key | title | year | country | category | stage | docs | requested | approved |",
-              "|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "## Donors", ""]
+    lines += [f"- {k}: {v} projects" for k, v in pdf["donor"].fillna("unknown").value_counts().items()]
+    lines += ["", "## Projects", "", "| key | title | donor | year | country | category | stage | docs | requested | approved |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
     def cell(v, fmt="{}"):
         return "" if v is None or pd.isna(v) else fmt.format(v)
 
     for r in pdf.itertuples():
-        lines.append(f"| {r.project_key} | {r.title[:60]} | {cell(r.funding_year, '{:.0f}')} | {cell(r.country)} | "
+        lines.append(f"| {r.project_key} | {r.title[:60]} | {cell(r.donor)} | {cell(r.funding_year, '{:.0f}')} | {cell(r.country)} | "
                      f"{cell(r.category)} | {r.stage} | {r.n_documents} | {cell(r.amount_requested_acn, '{:,.0f}')} | "
                      f"{cell(r.amount_approved_eur, '{:,.0f}')} |")
     errs = ddf[ddf["error"].notna()]

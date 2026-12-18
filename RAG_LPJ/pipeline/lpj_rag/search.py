@@ -8,6 +8,7 @@ project; every other signal is a boost, never a hard filter, so recall is not lo
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -178,9 +179,9 @@ class Searcher:
         return {r[0]: r[1] for r in rows}
 
     def projects_frame(self, f: dict, keys: list[str] | None = None) -> pd.DataFrame:
-        sql = ("SELECT title, acn_ref, ga_ref, funding_year, country, category, stage, budget_total_local, "
-               "budget_currency, budget_total_eur, amount_requested_acn, amount_approved_eur, n_documents "
-               "FROM projects WHERE is_general_folder = 0")
+        sql = ("SELECT title, donor, funders_mentioned, acn_ref, ga_ref, funding_year, country, category, stage, "
+               "budget_total_local, budget_currency, budget_total_eur, amount_requested_acn, amount_approved_eur, "
+               "n_documents FROM projects WHERE is_general_folder = 0")
         args: list = []
         if keys:
             sql += f" AND project_key IN ({','.join('?' * len(keys))})"
@@ -192,4 +193,30 @@ class Searcher:
             if f.get("years"):
                 sql += f" AND funding_year IN ({','.join('?' * len(f['years']))})"
                 args += f["years"]
-        return pd.read_sql_query(sql + " ORDER BY funding_year, title", self.con, params=args)
+        df = pd.read_sql_query(sql + " ORDER BY funding_year, title", self.con, params=args)
+        df["funders_mentioned"] = df["funders_mentioned"].map(
+            lambda v: "; ".join(json.loads(v)) if isinstance(v, str) and v.startswith("[") else (v or ""))
+        return df.rename(columns={"amount_requested_acn": "amount_requested_from_donor"})
+
+    def donor_summary(self, f: dict) -> str:
+        """Every donor in the registry with its projects: the whole list, not what retrieval found."""
+        df = self.projects_frame(f)
+        scope = " and ".join(x for x in (", ".join(f.get("countries", [])), ", ".join(map(str, f.get("years", [])))) if x)
+        lines = [f"[DONORS] Every donor in the project registry ({len(df)} projects"
+                 f"{' in ' + scope if scope else ''}; complete, unlike the excerpts):"]
+        for donor, g in df.groupby(df["donor"].fillna("unknown (collection folder not mapped)"), sort=False):
+            years = g["funding_year"].dropna()
+            span = f"{int(years.min())}-{int(years.max())}" if len(years) else "years unknown"
+            countries = ", ".join(f"{c} {n}" for c, n in g["country"].fillna("unknown").value_counts().items())
+            lines.append(f"- {donor}: donor of {len(g)} projects ({span}; {countries})")
+        mentioned: dict[str, list[str]] = {}
+        for r in df.itertuples():
+            for funder in filter(None, r.funders_mentioned.split("; ")):
+                mentioned.setdefault(funder, []).append(r.title)
+        if mentioned:
+            lines.append("Other funders named in project documents (co-funding, an earlier grant or only a "
+                         "reference: the role is not checked):")
+            for funder, titles in sorted(mentioned.items(), key=lambda x: -len(x[1])):
+                more = f"; and {len(titles) - 8} more" if len(titles) > 8 else ""
+                lines.append(f"- {funder}: named in {len(titles)} projects: {'; '.join(titles[:8])}{more}")
+        return "\n".join(lines)

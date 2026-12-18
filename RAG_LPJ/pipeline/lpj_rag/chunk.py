@@ -277,11 +277,16 @@ def project_card(p: dict, docs: pd.DataFrame, summary: str | None) -> str:
     year = int(p["funding_year"]) if p.get("funding_year") and not pd.isna(p["funding_year"]) else "unknown"
     lines.append(f"Country: {p.get('country') or 'unknown'}; implementing entity: "
                  f"{', '.join(p.get('entities') or []) or 'unknown'}")
+    donor = p.get("donor") or "unknown"
+    lines.append(f"Donor: {donor}")
+    mentioned = p.get("funders_mentioned") or []
+    if mentioned:
+        lines.append("Other funders named in its documents (role not checked): " + ", ".join(mentioned))
     lines.append(f"Category: {p.get('category') or 'unknown'}; funding year: {year}; stage: {p['stage']}")
     lines.append(f"Budget (latest spreadsheet): total {money(p.get('budget_total_local'), p.get('budget_currency') or '')}"
-                 f"; total in EUR {money(p.get('budget_total_eur'))}; requested from ACN "
+                 f"; total in EUR {money(p.get('budget_total_eur'))}; requested from the donor "
                  f"{money(p.get('amount_requested_acn'))}")
-    lines.append(f"Amount granted by ACN (from approval letter/acknowledgement): {money(p.get('amount_approved_eur'), 'EUR')}")
+    lines.append(f"Amount granted (from approval letter/acknowledgement): {money(p.get('amount_approved_eur'), 'EUR')}")
     if p.get("first_doc_date"):
         lines.append(f"Document dates: {p['first_doc_date']} to {p['last_doc_date']}")
     lines.append("Folder: " + "; ".join(p["folders"]))

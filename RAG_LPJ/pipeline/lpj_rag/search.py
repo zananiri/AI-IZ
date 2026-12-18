@@ -204,7 +204,7 @@ class Searcher:
         scope = " and ".join(x for x in (", ".join(f.get("countries", [])), ", ".join(map(str, f.get("years", [])))) if x)
         lines = [f"[DONORS] Every donor in the project registry ({len(df)} projects"
                  f"{' in ' + scope if scope else ''}; complete, unlike the excerpts):"]
-        for donor, g in df.groupby(df["donor"].fillna("unknown (collection folder not mapped)"), sort=False):
+        for donor, g in df.groupby(df["donor"].fillna("unknown (no donor in the folder name)"), sort=False):
             years = g["funding_year"].dropna()
             span = f"{int(years.min())}-{int(years.max())}" if len(years) else "years unknown"
             countries = ", ".join(f"{c} {n}" for c, n in g["country"].fillna("unknown").value_counts().items())

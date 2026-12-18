@@ -12,7 +12,7 @@ import pytest
 pd = pytest.importorskip("pandas")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "RAG_LPJ" / "pipeline"))
 from lpj_rag import answer as lpj
-from lpj_rag.build import donor_of, funders_mentioned
+from lpj_rag.build import donor_from_folder, donor_of, funders_mentioned, with_folder_donors
 
 DONORS = {
     "by_collection": {"friends of the holy land|\\bfhl\\b": "FHL", "\\bacn\\b|aid to the church in need": "ACN"},
@@ -23,7 +23,28 @@ DONORS = {
 def test_the_collection_folder_names_the_donor():
     assert donor_of(["13. Friends of the Holy Land (FHL)/GA 100 21 Clinic"], DONORS) == "FHL"
     assert donor_of(["14. ACN pastoral projects/2023/Youth camp"], DONORS) == "ACN"
-    assert donor_of(["15. New donor/Project"], DONORS) is None
+    assert donor_of(["15. Missio projects/2024/Bus"], DONORS) == "Missio"
+
+
+@pytest.mark.parametrize("folder, donor", [
+    ("15. Missio projects", "Missio"),
+    ("16. Renovabis (REN)", "REN (Renovabis)"),
+    ("Projects funded by Porticus", "Porticus"),
+    ("14. ACN pastoral projects", "ACN"),
+    ("17. Projects", None),
+    ("(root)", None),
+])
+def test_a_folder_no_config_line_matches_names_its_donor(folder, donor):
+    assert donor_from_folder(folder) == donor
+
+
+def test_donors_read_from_folder_names_are_looked_for_in_documents_too():
+    dcfg, derived = with_folder_donors(DONORS, ["14. ACN pastoral projects/A", "16. Renovabis (REN)/B", "(root)"])
+    assert derived == ["REN (Renovabis)"]
+    assert dcfg["mentioned"]["REN (Renovabis)"] == ["REN", "Renovabis"]
+    assert sorted(funders_mentioned("A grant from Renovabis and Caritas.", dcfg)) == ["Caritas", "REN (Renovabis)"]
+    assert funders_mentioned("A grant from Renovabis.", {**dcfg, "mentioned": {**dcfg["mentioned"],
+                             "Renovabis": ["renovabis"]}}, exclude="REN (Renovabis)") == []
 
 
 def test_funders_named_in_documents_are_whole_words_most_often_first_without_the_donor():

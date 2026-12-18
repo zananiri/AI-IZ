@@ -71,10 +71,12 @@ projects:
     Servants of the Lord (Al Maghtas / Anjara): ["servants of the lord", "maghtas", "matara", "anjara"]
     Terra Sancta College: ["terra sancta"]
     Projects Development Office: ["projects development office", "projects' development office"]
-  # Who funds a project. `by_collection`: the top-level folder of RAG_LPJ names the donor (regex on
-  # that folder's name -> donor); a new donor's folder needs a line here, or its projects get the
-  # donor "unknown". `mentioned`: other funders looked for in each project's documents; they are
-  # listed as "mentioned" (co-funding, an earlier grant or just a reference: not checked).
+  # Who funds a project: the top-level folder of RAG_LPJ it sits in. `by_collection`: regex on that
+  # folder's name -> donor. A folder no line matches gets its donor from its own name ("15. Missio
+  # projects" -> "Missio", "16. Renovabis (REN)" -> "REN (Renovabis)"), listed in the build report;
+  # add a line here only to give a fuller name. `mentioned`: other funders looked for in each
+  # project's documents, listed as "mentioned" (co-funding, an earlier grant or just a reference:
+  # not checked); donors read from folder names are looked for too.
   donors:
     by_collection:
       "friends of the holy land|\\bfhl\\b": "FHL (Friends of the Holy Land)"

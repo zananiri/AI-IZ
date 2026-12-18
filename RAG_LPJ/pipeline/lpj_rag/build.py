@@ -78,23 +78,66 @@ def _keyword_hits(text: str, table: dict[str, list[str]]) -> Counter:
     return hits
 
 
+# Words around a donor's name in a collection folder's name ("14. ACN pastoral projects").
+_FOLDER_FILLER = {"project", "projects", "pastoral", "grant", "grants", "programme", "programmes", "program",
+                  "programs", "files", "archive", "documents", "funded", "funding", "by", "of", "for", "from",
+                  "the", "and", "&", "-", "–"}
+
+
+def donor_from_folder(top: str) -> str | None:
+    """A donor name read from a collection folder's name, for folders no donors.by_collection line
+    matches: "15. Missio projects" -> "Missio", "16. Renovabis (REN)" -> "REN (Renovabis)",
+    "Projects funded by Porticus" -> "Porticus". None when nothing but filler is left."""
+    if top.startswith("("):                       # "(root)": files lying directly in RAG_LPJ
+        return None
+    name = re.sub(r"^\s*\d+(\.\d+)*[.)]?\s+", "", top).strip()
+    m = re.search(r"\(([^()]+)\)\s*$", name)
+    short = m[1].strip() if m else None
+    words = (name[: m.start()] if m else name).split()
+    while words and words[0].lower() in _FOLDER_FILLER:
+        words.pop(0)
+    while words and words[-1].lower() in _FOLDER_FILLER:
+        words.pop()
+    full = " ".join(words)
+    if short and full:
+        return f"{short} ({full})"
+    return short or full or None
+
+
 def donor_of(folders: list[str], dcfg: dict) -> str | None:
-    """The donor named by the project's top-level collection folder ("13. Friends of the Holy Land (FHL)")."""
+    """The donor named by the project's top-level collection folder ("13. Friends of the Holy Land (FHL)"):
+    the first donors.by_collection pattern that matches it, else the name read from the folder."""
     for folder in folders:
-        top = folder.split("/", 1)[0].lower()
+        top = folder.split("/", 1)[0]
         for pattern, donor in (dcfg.get("by_collection") or {}).items():
-            if re.search(pattern, top):
+            if re.search(pattern, top.lower()):
                 return donor
-    return None
+    return donor_from_folder(folders[0].split("/", 1)[0]) if folders else None
+
+
+def with_folder_donors(dcfg: dict, folders: list[str]) -> tuple[dict, list[str]]:
+    """donors config with the donors read from folder names added to `mentioned` (so other projects'
+    documents naming them are found too), and those donors' names."""
+    patterns = list(dcfg.get("by_collection") or {})
+    tops = {f.split("/", 1)[0] for f in folders}
+    derived = sorted({d for t in tops if not any(re.search(p, t.lower()) for p in patterns)
+                      and (d := donor_from_folder(t))})
+    mentioned = dict(dcfg.get("mentioned") or {})
+    for donor in derived:
+        if donor not in mentioned:
+            m = re.match(r"^(.*?) \((.*)\)$", donor)
+            mentioned[donor] = [w for w in (m.groups() if m else (donor,)) if len(w) >= 3]
+    return {**dcfg, "mentioned": mentioned}, derived
 
 
 def funders_mentioned(text: str, dcfg: dict, exclude: str | None = None) -> list[str]:
-    """Funders from donors.mentioned named in the text, most often first. Whole words only, so
-    "missio" does not match "mission"."""
+    """Funders from donors.mentioned named in the text, most often first, leaving out the project's
+    own donor (`exclude`, also when it holds the funder's name: "REN (Renovabis)" and "Renovabis").
+    Whole words only, so "missio" does not match "mission"."""
     low = text.lower()
     hits = Counter()
     for funder, words in (dcfg.get("mentioned") or {}).items():
-        if funder == exclude:
+        if exclude and funder.lower() in exclude.lower():
             continue
         n = sum(len(re.findall(r"(?<![a-z])" + re.escape(w.lower()) + r"(?![a-z])", low)) for w in words)
         if n:
@@ -314,6 +357,9 @@ def run_build(cfg: dict) -> None:
             p["ga"].update(refs)
     ddf["project_key"] = ddf["project_folder"].map(folder_key)
 
+    # donors read from folder names (no donors.by_collection line) are looked for in documents too
+    dcfg, folder_donors = with_folder_donors(pcfg.get("donors") or {}, [f for p in projects.values()
+                                                                        for f in p["folders"]])
     prows = []
     for key, p in projects.items():
         g = ddf[ddf["project_key"] == key]
@@ -326,7 +372,6 @@ def run_build(cfg: dict) -> None:
         country_hits = _keyword_hits(" ".join(p["folders"]) * 5 + " " + texts, pcfg["countries"])
         country = country_path[0] if country_path else (country_hits.most_common(1)[0][0] if country_hits else None)
         entities = [e for e, _ in _keyword_hits(evidence + " " + texts, pcfg["entities"]).most_common(3)]
-        dcfg = pcfg.get("donors") or {}
         donor = donor_of(p["folders"], dcfg)
         mentioned = funders_mentioned(_project_full_text(paths, g), dcfg, exclude=donor)
         category = None
@@ -387,7 +432,7 @@ def run_build(cfg: dict) -> None:
     ddf.to_parquet(paths.documents, index=False)
     pdf.to_parquet(paths.work / "projects.parquet", index=False)
     bdf.to_parquet(paths.work / "budget_lines.parquet", index=False)
-    _report(paths, ddf, pdf, bdf)
+    _report(paths, ddf, pdf, bdf, folder_donors)
     log(f"build: {len(ddf)} documents, {len(pdf)} projects, {len(bdf)} budget rows")
 
 
@@ -406,7 +451,7 @@ def _project_text_sample(paths, g: pd.DataFrame, per_doc: int = 1500, total: int
     return " ".join(out)
 
 
-def _report(paths, ddf: pd.DataFrame, pdf: pd.DataFrame, bdf: pd.DataFrame) -> None:
+def _report(paths, ddf: pd.DataFrame, pdf: pd.DataFrame, bdf: pd.DataFrame, folder_donors: list[str]) -> None:
     lines = ["# Build report", "", f"- documents: {len(ddf)}", f"- projects: {len(pdf)}",
              f"- budget rows: {len(bdf)}", "", "## Documents by type", ""]
     lines += [f"- {k}: {v}" for k, v in ddf["doc_type"].value_counts().items()]
@@ -418,6 +463,9 @@ def _report(paths, ddf: pd.DataFrame, pdf: pd.DataFrame, bdf: pd.DataFrame) -> N
     lines += ["", "## Languages", ""] + [f"- {k}: {v}" for k, v in ddf["language"].value_counts().items()]
     lines += ["", "## Donors", ""]
     lines += [f"- {k}: {v} projects" for k, v in pdf["donor"].fillna("unknown").value_counts().items()]
+    if folder_donors:
+        lines += ["", "Read from folder names (no line in config.yaml donors.by_collection; add one to give a "
+                  "fuller name): " + ", ".join(folder_donors)]
     lines += ["", "## Projects", "", "| key | title | donor | year | country | category | stage | docs | requested | approved |",
               "|---|---|---|---|---|---|---|---|---|---|"]
     def cell(v, fmt="{}"):
